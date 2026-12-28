@@ -1,0 +1,50 @@
+# Model weights and partial downloads
+*.gguf
+*.safetensors
+*.bin
+*.part
+*.part.size
+/models/
+image-models/*.gguf
+image-models/*.safetensors
+video-models/*.gguf
+video-models/*.safetensors
+video-models/loras/
+/bin-archive/
+
+# Runtime data
+/logs/
+*.log
+/cache/
+/chats/
+/generated/
+download-controls.json
+router-settings.json
+media-settings.json
+nx-ai.env
+downloads.json
+*.pid
+
+# Backups and caches
+*.bak
+*.bak*
+*.orig
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+.env*
+
+# Next.js UI
+ui/node_modules/
+ui/.next/
+ui/out/
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# OS files
+.DS_Store
+Thumbs.db

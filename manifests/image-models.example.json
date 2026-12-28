@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "models_dir": "/sdcard/Download/ai/image-models",
+  "sd_bin": "/data/local/tmp/sd/sd-cli",
+  "models": [
+    {
+      "id": "img:sdxl-lightning",
+      "name": "SDXL Lightning",
+      "param_size": "3.5B",
+      "uncensored": false,
+      "description": "Ultra-fast 4-step SDXL single-file checkpoint (t2i & img2img)",
+      "mode": "img2img",
+      "required_files": [
+        "sdxl_lightning_4step.safetensors"
+      ],
+      "args": {
+        "model": "sdxl_lightning_4step.safetensors"
+      },
+      "defaults": {
+        "width": 512,
+        "height": 512,
+        "steps": 4,
+        "cfg_scale": 1.5,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": true,
+        "offload_to_cpu": false
+      }
+    },
+    {
+      "id": "img:z-image-turbo-npu",
+      "name": "Z-Image Turbo (NPU FP8)",
+      "param_size": "6B",
+      "uncensored": false,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "Hexagon HTP v79 FP8 (F8_E4M3) + Qwen3-4B Q4_0 — up to 11x faster on Snapdragon 8 Elite NPU",
+      "mode": "img2img",
+      "required_files": [
+        "z-image-turbo_fp8_scaled_e4m3fn_KJ.safetensors",
+        "Qwen3-4B-Q4_0.gguf",
+        "ae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "z-image-turbo_fp8_scaled_e4m3fn_KJ.safetensors",
+        "llm": "Qwen3-4B-Q4_0.gguf",
+        "vae": "ae.safetensors"
+      },
+      "defaults": {
+        "width": 512,
+        "height": 512,
+        "steps": 8,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": true,
+        "offload_to_cpu": false,
+        "backend": "npu"
+      }
+    },
+    {
+      "id": "img:flux2-klein-4b-npu",
+      "name": "FLUX.2 Klein 4B (NPU FP8)",
+      "param_size": "4B",
+      "uncensored": false,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "Hexagon HTP v79 FP8 (F8_E4M3) 4-step DiT + Qwen3-4B Q4_0 — validated on SM8750 HTP v79",
+      "mode": "img2img",
+      "required_files": [
+        "flux-2-klein-4b-fp8.safetensors",
+        "Qwen3-4B-Q4_0.gguf",
+        "flux2-vae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "flux-2-klein-4b-fp8.safetensors",
+        "llm": "Qwen3-4B-Q4_0.gguf",
+        "vae": "flux2-vae.safetensors"
+      },
+      "defaults": {
+        "width": 512,
+        "height": 512,
+        "steps": 4,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": true,
+        "offload_to_cpu": false,
+        "backend": "npu"
+      }
+    },
+    {
+      "id": "img:chroma-npu",
+      "name": "Chroma (NPU Q4_0)",
+      "param_size": "8.9B",
+      "uncensored": true,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "Uncensored FLUX-derived Chroma1-HD Q4_0 configured for Hexagon NPU (HTP v79)",
+      "mode": "img2img",
+      "required_files": [
+        "Chroma1-HD-Q4_0.gguf",
+        "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+        "ae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "Chroma1-HD-Q4_0.gguf",
+        "t5xxl": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+        "vae": "ae.safetensors"
+      },
+      "defaults": {
+        "width": 320,
+        "height": 320,
+        "steps": 6,
+        "cfg_scale": 2.5,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": false,
+        "offload_to_cpu": true,
+        "backend": "npu"
+      }
+    },
+    {
+      "id": "img:flux1-kontext-npu",
+      "name": "FLUX.1 Kontext (NPU Q4_0)",
+      "param_size": "12B",
+      "uncensored": false,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "Instruction-based image editing & t2i in Hexagon-native Q4_0 (supports reference photo + text)",
+      "mode": "kontext",
+      "required_files": [
+        "flux1-kontext-dev-Q4_0.gguf",
+        "clip_l.safetensors",
+        "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+        "ae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "flux1-kontext-dev-Q4_0.gguf",
+        "clip_l": "clip_l.safetensors",
+        "t5xxl": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+        "vae": "ae.safetensors"
+      },
+      "defaults": {
+        "width": 384,
+        "height": 384,
+        "steps": 6,
+        "cfg_scale": 1,
+        "guidance": 2.5,
+        "sampling_method": "euler",
+        "strength": 0.75,
+        "diffusion_fa": true,
+        "offload_to_cpu": true,
+        "backend": "npu"
+      }
+    },
+    {
+      "id": "img:z-image-turbo-nsfw-v2-npu",
+      "name": "Z-Image Turbo NSFW v2 (NPU Q8_0)",
+      "param_size": "6B",
+      "uncensored": true,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "Uncensored Z-Image Turbo NSFW v2 in Hexagon-native Q8_0, reusing the existing Qwen3-4B Q4_0 encoder and ae.safetensors VAE",
+      "mode": "img2img",
+      "required_files": [
+        "z_image_nsfw_v2-Q8_0.gguf",
+        "Qwen3-4B-Q4_0.gguf",
+        "ae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "z_image_nsfw_v2-Q8_0.gguf",
+        "llm": "Qwen3-4B-Q4_0.gguf",
+        "vae": "ae.safetensors"
+      },
+      "defaults": {
+        "width": 512,
+        "height": 512,
+        "steps": 8,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": true,
+        "offload_to_cpu": false,
+        "backend": "npu"
+      }
+    },
+    {
+      "id": "img:flux2-klein-4b-uncensored-npu",
+      "name": "FLUX.2 Klein 4B Uncensored (NPU FP8)",
+      "param_size": "4B",
+      "uncensored": true,
+      "device": "Hexagon NPU (HTP v79)",
+      "description": "FLUX.2 Klein 4B NPU FP8 4-step DiT with the abliterated Qwen3-4B Q8_0 text encoder, reusing existing flux-2-klein-4b-fp8.safetensors and flux2-vae.safetensors",
+      "mode": "img2img",
+      "required_files": [
+        "flux-2-klein-4b-fp8.safetensors",
+        "qwen3-4b-abliterated-q8_0.gguf",
+        "flux2-vae.safetensors"
+      ],
+      "args": {
+        "diffusion_model": "flux-2-klein-4b-fp8.safetensors",
+        "llm": "qwen3-4b-abliterated-q8_0.gguf",
+        "vae": "flux2-vae.safetensors"
+      },
+      "defaults": {
+        "width": 512,
+        "height": 512,
+        "steps": 4,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "strength": 0.65,
+        "diffusion_fa": true,
+        "offload_to_cpu": false,
+        "backend": "npu"
+      }
+    }
+  ],
+  "sd_npu_bin": "/data/local/tmp/sd-npu/sd-cli"
+}

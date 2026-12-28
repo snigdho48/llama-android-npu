@@ -1,0 +1,1132 @@
+# NX-AI download controls: Pause / Resume / Retry, per-download speed limits,
+# and a max-concurrent-downloads setting for router-managed and external (curl) downloads.
+#
+# Router-managed downloads (POST /api/hf/download) are run here with
+#   curl -L -C - [--limit-rate N] -o <file>.part <url>
+# so they can be paused (curl stopped, .part kept), resumed (curl -C -) and throttled.
+# External downloads (curl started outside NX-AI) are adopted on demand: their PID, URL,
+# destination and --limit-rate are read from /proc and stored in the state file, so Pause can
+# stop that PID and Resume can continue it with curl -C -.
+#
+# State survives router restarts: /sdcard/Download/ai/download-controls.json
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import urllib.parse
+
+AI_DIR = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
+MODELS_DIR = AI_DIR + "/models"
+STATE_FILE = AI_DIR + "/download-controls.json"
+LOG_DIR = AI_DIR + "/logs"
+TERMUX_CURL = "/data/data/com.termux/files/usr/bin/curl"
+TERMUX_LIB = "/data/data/com.termux/files/usr/lib"
+try:
+    DEFAULT_MAX_CONCURRENT = max(0, int(os.environ.get("NX_MAX_CONCURRENT_DOWNLOADS", "2")))
+except ValueError:
+    DEFAULT_MAX_CONCURRENT = 2
+TICK_S = 1.0
+
+_LOCK = threading.RLock()
+_STATE = {"max_concurrent": DEFAULT_MAX_CONCURRENT, "items": {}}
+_PROCS = {}        # item id -> subprocess.Popen (workers started by this router)
+_INTENT = {}       # item id -> "pause" | "cancel" | "restart" (why we are stopping its worker)
+_ADOPTED = {}      # item id -> pid of an external curl adopted while it keeps running
+_SPEED = {}        # item id -> {"samples": [(mono, size)], "last_change": mono}
+_TOTALS = {}       # item id -> int
+_SEQ = [0]
+_STARTED = [False]
+_TOKEN_FN = [None]
+_LOG_FN = [None]
+
+
+def _log(msg):
+    fn = _LOG_FN[0]
+    try:
+        if fn:
+            fn("[dl-controls] " + msg)
+            return
+    except Exception:
+        pass
+    print("[dl-controls] " + msg, flush=True)
+
+
+# ------------------------------------------------------------------ helpers
+def _now():
+    return time.time()
+
+
+def _size(p):
+    try:
+        return os.path.getsize(p)
+    except OSError:
+        return None
+
+
+def parse_rate(v):
+    """Accepts 0/None/''/'unlimited' -> 0, int bytes/s, or curl-style '500K', '1M', '2MB/s', '750kbps'."""
+    if v is None:
+        return 0
+    if isinstance(v, bool):
+        raise ValueError("invalid speed limit")
+    if isinstance(v, (int, float)):
+        n = int(v)
+        if n < 0:
+            raise ValueError("speed limit must be >= 0")
+        return n
+    s = str(v).strip().lower().replace(" ", "")
+    if s in ("", "0", "unlimited", "none", "null", "off"):
+        return 0
+    s = s.replace("/s", "").replace("ps", "").replace("b/s", "")
+    m = re.match(r"^(\d+(?:\.\d+)?)([kmg]?)b?$", s)
+    if not m:
+        raise ValueError("invalid speed limit: %s" % v)
+    num = float(m.group(1))
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(2)]
+    return int(num * mult)
+
+
+def rate_label(bps):
+    bps = int(bps or 0)
+    if bps <= 0:
+        return "Unlimited"
+    if bps % (1024 ** 2) == 0:
+        return "%d MB/s" % (bps // 1024 ** 2)
+    if bps >= 1024 ** 2:
+        return "%.1f MB/s" % (bps / 1024 ** 2)
+    if bps >= 1024:
+        return "%d KB/s" % round(bps / 1024)
+    return "%d B/s" % bps
+
+
+def _curl_bin():
+    if os.path.isfile(TERMUX_CURL) and os.access(TERMUX_CURL, os.X_OK):
+        return TERMUX_CURL
+    return "/system/bin/curl"
+
+
+def _read_cmdline_args(pid):
+    try:
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "r") as f:
+            st = f.read()
+        state = st.rsplit(")", 1)[1].split()[0]
+        return state != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _all_curl_procs():
+    """[(pid, args, cwd)] for curl/wget/aria2 processes."""
+    out = []
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return out
+    for p in pids:
+        if not p.isdigit():
+            continue
+        args = _read_cmdline_args(p)
+        if not args:
+            continue
+        exe = os.path.basename(args[0])
+        if exe not in ("curl", "wget", "aria2c"):
+            continue
+        try:
+            cwd = os.readlink("/proc/%s/cwd" % p)
+        except OSError:
+            cwd = ""
+        out.append((int(p), args, cwd))
+    return out
+
+
+def _arg_output(args):
+    for i, a in enumerate(args):
+        if a in ("-o", "--output", "-O") and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--output="):
+            return a.split("=", 1)[1]
+        if a.startswith("-o") and len(a) > 2 and not a.startswith("--"):
+            return a[2:]
+    return None
+
+
+def _arg_url(args):
+    urls = [a for a in args[1:] if re.match(r"^https?://", a, re.I)]
+    return urls[-1] if urls else ""
+
+
+def _arg_limit(args):
+    for i, a in enumerate(args):
+        if a == "--limit-rate" and i + 1 < len(args):
+            try:
+                return parse_rate(args[i + 1])
+            except ValueError:
+                return 0
+        if a.startswith("--limit-rate="):
+            try:
+                return parse_rate(a.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def _proc_for_part(part_path, procs=None):
+    """Find a live curl writing this .part file. Returns (pid, args) or None."""
+    base = os.path.basename(part_path)
+    real_dir = os.path.realpath(os.path.dirname(part_path))
+    for pid, args, cwd in (procs if procs is not None else _all_curl_procs()):
+        out = _arg_output(args)
+        if out:
+            cand = out if os.path.isabs(out) else os.path.join(cwd or "", out)
+            if os.path.basename(cand) == base and os.path.realpath(os.path.dirname(cand)) == real_dir:
+                return pid, args
+        elif base in " ".join(args):
+            return pid, args
+    # fall back: whoever holds the file open
+    try:
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            fdd = "/proc/%s/fd" % p
+            try:
+                fds = os.listdir(fdd)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    tgt = os.readlink(os.path.join(fdd, fd))
+                except OSError:
+                    continue
+                if tgt.endswith(".part") and os.path.realpath(tgt) == os.path.realpath(part_path):
+                    args = _read_cmdline_args(p)
+                    if args and os.path.basename(args[0]) in ("curl", "wget", "aria2c"):
+                        return int(p), args
+    except OSError:
+        pass
+    return None
+
+
+def _stop_pid(pid, timeout=5.0):
+    """SIGTERM, then SIGKILL if needed. Returns True when the pid is gone."""
+    if not _pid_alive(pid):
+        return True
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return not _pid_alive(pid)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not _pid_alive(pid)
+
+
+def _sidecar_total(part_path):
+    for suffix in (".size",):
+        p = part_path + suffix
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) < 4096:
+                raw = open(p).read().strip()
+                if raw.isdigit():
+                    return int(raw)
+        except OSError:
+            pass
+    meta = part_path + ".meta"
+    try:
+        if os.path.isfile(meta) and os.path.getsize(meta) < 65536:
+            obj = json.loads(open(meta).read())
+            if isinstance(obj, dict):
+                for k in ("total", "size", "total_bytes", "content_length", "expected"):
+                    if obj.get(k):
+                        return int(obj[k])
+    except Exception:
+        pass
+    return 0
+
+
+def _category_for(path):
+    d = os.path.realpath(os.path.dirname(path))
+    if d.endswith("/image-models"):
+        return "image"
+    if d.endswith("/video-models"):
+        return "video"
+    if d.endswith("/mmproj"):
+        return "mmproj"
+    return "text"
+
+
+def external_id_for(part_path):
+    return "part-" + _category_for(part_path) + "-" + os.path.basename(part_path)
+
+
+# ------------------------------------------------------------------ persistence
+def _save_locked():
+    tmp = STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(_STATE, f, indent=1, sort_keys=True)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        _log("state save failed: %s" % e)
+
+
+def _load():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            mc = data.get("max_concurrent", DEFAULT_MAX_CONCURRENT)
+            _STATE["max_concurrent"] = _norm_max(mc)
+            items = data.get("items") or {}
+            if isinstance(items, dict):
+                _STATE["items"] = {k: v for k, v in items.items() if isinstance(v, dict)}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        _log("state load failed: %s" % e)
+
+
+def _norm_max(v):
+    if v is None:
+        return 0
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("unlimited", "0", "", "none", "null"):
+            return 0
+        v = int(s)
+    v = int(v)
+    if v < 0:
+        raise ValueError("max_concurrent must be >= 0")
+    return v
+
+
+# ------------------------------------------------------------------ item helpers
+def _item_paths(it):
+    return it.get("part_path") or ""
+
+
+def _live_worker_locked(it):
+    """Return pid of the live worker for this item (ours or adopted external), else None."""
+    iid = it["id"]
+    p = _PROCS.get(iid)
+    if p is not None and p.poll() is None:
+        return p.pid
+    pid = _ADOPTED.get(iid)
+    if pid and _pid_alive(pid):
+        args = _read_cmdline_args(pid)
+        if args and os.path.basename(it["part_path"]) in " ".join(args):
+            return pid
+    return None
+
+
+def _find_item_locked(key):
+    key = str(key or "")
+    items = _STATE["items"]
+    if key in items:
+        return items[key]
+    kl = key.lower()
+    for it in items.values():
+        if kl in (str(it.get("basename", "")).lower(), os.path.basename(it.get("part_path", "")).lower()):
+            return it
+    # external id form: part-<cat>-<file>.part
+    m = re.match(r"^part-[a-z]+-(.+\.part)$", key)
+    if m:
+        base = m.group(1)[:-5].lower()
+        for it in items.values():
+            if str(it.get("basename", "")).lower() == base:
+                return it
+    if key.startswith("npu-"):
+        base = key[4:].lower()
+        for it in items.values():
+            if str(it.get("basename", "")).lower() == base:
+                return it
+    return None
+
+
+def _locate_part(key):
+    """Resolve an id/basename to an existing .part path on disk (for external downloads)."""
+    key = str(key or "")
+    names = []
+    m = re.match(r"^part-[a-z]+-(.+\.part)$", key)
+    if m:
+        names.append(m.group(1))
+    elif key.startswith("npu-"):
+        names.append(key[4:] + ".part")
+    else:
+        names.append(key if key.endswith(".part") else key + ".part")
+        names.append(os.path.basename(key))
+    roots = [MODELS_DIR, os.path.join(MODELS_DIR, "mmproj"), AI_DIR + "/image-models", AI_DIR + "/video-models"]
+    for root in roots:
+        for n in names:
+            n = os.path.basename(n)
+            if not n or n in (".", ".."):
+                continue
+            p = os.path.join(root, n)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _new_item(iid, basename, url, part_path, source, status):
+    return {
+        "id": iid,
+        "basename": basename,
+        "filename": basename,
+        "repo_id": "",
+        "url": url or "",
+        "part_path": part_path,
+        "final_path": part_path[:-5] if part_path.endswith(".part") else part_path,
+        "source": source,
+        "status": status,
+        "speed_limit_bps": 0,   # default is ALWAYS unlimited for a new download
+        "error": None,
+        "started_at": _now(),
+        "updated_at": _now(),
+        "queued_at": None,
+        "managed": source != "external",
+    }
+
+
+def _adopt_external_locked(key, procs=None):
+    """Ensure a state item exists for an external .part download. Returns item or None."""
+    it = _find_item_locked(key)
+    if it:
+        return it
+    part = _locate_part(key)
+    if not part:
+        return None
+    base = os.path.basename(part)[:-5]
+    iid = key if str(key).startswith(("part-", "npu-")) else external_id_for(part)
+    it = _new_item(iid, base, "", part, "external", "downloading")
+    found = _proc_for_part(part, procs)
+    if found:
+        pid, args = found
+        it["url"] = _arg_url(args)
+        it["speed_limit_bps"] = _arg_limit(args)
+        it["limit_from_cmdline"] = True
+        _ADOPTED[iid] = pid
+    _STATE["items"][iid] = it
+    return it
+
+
+def _refresh_external_locked(it, procs):
+    """Keep URL / limit / pid of a still-external running curl up to date."""
+    if it.get("managed"):
+        return
+    if _PROCS.get(it["id"]) is not None:
+        return
+    found = _proc_for_part(it["part_path"], procs)
+    if found:
+        pid, args = found
+        _ADOPTED[it["id"]] = pid
+        u = _arg_url(args)
+        if u:
+            it["url"] = u
+        if it.get("limit_from_cmdline", True) and not it.get("limit_user_set"):
+            it["speed_limit_bps"] = _arg_limit(args)
+
+
+# ------------------------------------------------------------------ workers
+def _spawn_locked(it):
+    part = it["part_path"]
+    url = it.get("url") or ""
+    if not url:
+        it["status"] = "error"
+        it["error"] = "Source URL unknown; cannot resume this download"
+        it["updated_at"] = _now()
+        _save_locked()
+        return False
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    cmd = [_curl_bin(), "-L", "-C", "-", "--retry", "5", "--retry-delay", "3",
+           "--connect-timeout", "30", "-sS"]
+    lim = int(it.get("speed_limit_bps") or 0)
+    if lim > 0:
+        cmd += ["--limit-rate", str(lim)]
+    tok = None
+    try:
+        tok = _TOKEN_FN[0]() if _TOKEN_FN[0] else None
+    except Exception:
+        tok = None
+    if tok and "huggingface.co" in url:
+        cmd += ["-H", "Authorization: Bearer " + tok]
+    cmd += ["-o", os.path.basename(part), url]
+    env = dict(os.environ)
+    if cmd[0] == TERMUX_CURL:
+        env["LD_LIBRARY_PATH"] = TERMUX_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        errf = open(os.path.join(LOG_DIR, "dl-controls.log"), "ab")
+    except OSError:
+        errf = subprocess.DEVNULL
+    try:
+        p = subprocess.Popen(cmd, cwd=os.path.dirname(part), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=errf, env=env, start_new_session=True)
+    except Exception as e:
+        it["status"] = "error"
+        it["error"] = "Failed to start curl: %s" % e
+        it["updated_at"] = _now()
+        _save_locked()
+        return False
+    _PROCS[it["id"]] = p
+    _ADOPTED.pop(it["id"], None)
+    _INTENT.pop(it["id"], None)
+    it["managed"] = True
+    it["status"] = "downloading"
+    it["error"] = None
+    it["pid"] = p.pid
+    it["updated_at"] = _now()
+    it["worker_started_at"] = _now()
+    _save_locked()
+    _log("started %s (pid %d, limit %s)" % (it["basename"], p.pid, rate_label(lim)))
+    return True
+
+
+def _active_count_locked(procs=None):
+    procs = procs if procs is not None else _all_curl_procs()
+    n = 0
+    counted_parts = set()
+    for it in _STATE["items"].values():
+        if it.get("status") == "downloading" and _live_worker_locked(it):
+            n += 1
+            counted_parts.add(os.path.realpath(it["part_path"]))
+    # external curls not tracked as items
+    for pid, args, cwd in procs:
+        out = _arg_output(args)
+        if not out:
+            continue
+        cand = out if os.path.isabs(out) else os.path.join(cwd or "", out)
+        rp = os.path.realpath(cand)
+        if rp in counted_parts:
+            continue
+        if any(os.path.basename(rp) == os.path.basename(c) for c in counted_parts):
+            continue
+        counted_parts.add(rp)
+        n += 1
+    return n
+
+
+def _slots_free_locked(procs=None):
+    mc = int(_STATE.get("max_concurrent") or 0)
+    if mc <= 0:
+        return True
+    return _active_count_locked(procs) < mc
+
+
+def _request_start_locked(it):
+    """Start now if a slot is free, otherwise queue."""
+    if _slots_free_locked():
+        return _spawn_locked(it)
+    it["status"] = "queued"
+    it["queued_at"] = _now()
+    it["updated_at"] = _now()
+    it["error"] = None
+    _save_locked()
+    return True
+
+
+def _stop_worker_locked(it, intent):
+    """Stop the item's worker (ours or external). Returns True if stopped/none running."""
+    iid = it["id"]
+    pid = _live_worker_locked(it)
+    if pid is None:
+        found = _proc_for_part(it["part_path"])
+        if found:
+            pid = found[0]
+            if not it.get("url"):
+                it["url"] = _arg_url(found[1])
+    if pid is None:
+        return True
+    _INTENT[iid] = intent
+    # record external details before killing
+    args = _read_cmdline_args(pid)
+    if args:
+        u = _arg_url(args)
+        if u and not it.get("url"):
+            it["url"] = u
+    ok = _stop_pid(pid)
+    p = _PROCS.get(iid)
+    if p is not None:
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        _PROCS.pop(iid, None)
+    _ADOPTED.pop(iid, None)
+    return ok
+
+
+def _finish_locked(it):
+    part = it["part_path"]
+    final = it["final_path"]
+    try:
+        if os.path.isfile(part):
+            os.replace(part, final)
+    except OSError as e:
+        it["status"] = "error"
+        it["error"] = "Downloaded but could not rename: %s" % e
+        return
+    sz = _size(final) or 0
+    it["status"] = "done"
+    it["error"] = None
+    it["final_size"] = sz
+    it["speed_bps"] = 0
+    it["updated_at"] = _now()
+    _log("complete %s (%d bytes)" % (it["basename"], sz))
+
+
+def _check_workers_locked(procs):
+    for iid, it in list(_STATE["items"].items()):
+        p = _PROCS.get(iid)
+        if p is not None:
+            rc = p.poll()
+            if rc is None:
+                continue
+            _PROCS.pop(iid, None)
+            intent = _INTENT.pop(iid, None)
+            if intent in ("pause", "cancel", "restart"):
+                continue
+            if it.get("status") != "downloading":
+                continue
+            _handle_exit_locked(it, rc)
+            continue
+        pid = _ADOPTED.get(iid)
+        if pid:
+            if _pid_alive(pid) and os.path.basename(it["part_path"]) in " ".join(_read_cmdline_args(pid)):
+                continue
+            _ADOPTED.pop(iid, None)
+            intent = _INTENT.pop(iid, None)
+            if intent in ("pause", "cancel", "restart"):
+                continue
+            if it.get("status") == "downloading" and not it.get("managed"):
+                # external curl ended on its own
+                if os.path.isfile(it["final_path"]) and not os.path.isfile(it["part_path"]):
+                    it["status"] = "done"
+                    it["updated_at"] = _now()
+                elif os.path.isfile(it["part_path"]):
+                    total = _total_locked(it)
+                    sz = _size(it["part_path"]) or 0
+                    if total and sz >= total:
+                        _finish_locked(it)
+                    else:
+                        it["status"] = "error"
+                        it["error"] = "External download stopped at %d bytes" % sz
+                        it["updated_at"] = _now()
+                _save_locked()
+
+
+def _handle_exit_locked(it, rc):
+    part = it["part_path"]
+    sz = _size(part)
+    total = _total_locked(it)
+    if rc == 0 and sz is not None and (not total or sz >= total):
+        _finish_locked(it)
+    elif rc == 0 and sz is None and os.path.isfile(it["final_path"]):
+        it["status"] = "done"
+    else:
+        it["status"] = "error"
+        it["error"] = "curl exited with code %s at %s bytes" % (rc, sz if sz is not None else 0)
+        it["updated_at"] = _now()
+        _log("failed %s: %s" % (it["basename"], it["error"]))
+    it["speed_bps"] = 0
+    _save_locked()
+
+
+def _total_locked(it):
+    iid = it["id"]
+    t = _TOTALS.get(iid) or 0
+    if not t:
+        t = _sidecar_total(it["part_path"]) or int(it.get("total") or 0)
+        if t:
+            _TOTALS[iid] = t
+    return t
+
+
+def _speed_locked(it, size):
+    mono = time.monotonic()
+    ent = _SPEED.setdefault(it["id"], {"samples": [], "last_change": mono})
+    s = ent["samples"]
+    if not s:
+        s.append((mono, size))
+    elif size != s[-1][1]:
+        if size < s[-1][1]:
+            s.clear()
+        s.append((mono, size))
+        ent["last_change"] = mono
+    elif mono - s[-1][0] >= 0.5:
+        s.append((mono, size))
+    while len(s) > 2 and mono - s[1][0] > 10:
+        s.pop(0)
+    if mono - ent["last_change"] > 10 or len(s) < 2:
+        return 0
+    dt = s[-1][0] - s[0][0]
+    db = s[-1][1] - s[0][1]
+    if dt <= 0.2 or db <= 0:
+        return 0
+    return int(db / dt)
+
+
+def _schedule_locked(procs):
+    queued = [it for it in _STATE["items"].values() if it.get("status") == "queued"]
+    queued.sort(key=lambda x: x.get("queued_at") or x.get("started_at") or 0)
+    for it in queued:
+        if not _slots_free_locked(procs):
+            break
+        _spawn_locked(it)
+        procs = _all_curl_procs()
+
+
+def _tick():
+    with _LOCK:
+        procs = _all_curl_procs()
+        _check_workers_locked(procs)
+        procs = _all_curl_procs()
+        _schedule_locked(procs)
+
+
+def _loop():
+    while True:
+        try:
+            _tick()
+        except Exception as e:
+            _log("tick error: %s" % e)
+        time.sleep(TICK_S)
+
+
+def init(token_fn=None, log_fn=None):
+    if _STARTED[0]:
+        return
+    _STARTED[0] = True
+    _TOKEN_FN[0] = token_fn
+    _LOG_FN[0] = log_fn
+    with _LOCK:
+        _load()
+        procs = _all_curl_procs()
+        for it in _STATE["items"].values():
+            found = _proc_for_part(it["part_path"], procs)
+            st = it.get("status")
+            if st == "downloading":
+                if found:
+                    # worker survived the router restart; keep tracking it
+                    if it.get("managed") and found[0]:
+                        _ADOPTED[it["id"]] = found[0]
+                    else:
+                        _ADOPTED[it["id"]] = found[0]
+                else:
+                    # worker died with the router: continue from the .part file
+                    if os.path.isfile(it["final_path"]) and not os.path.isfile(it["part_path"]):
+                        it["status"] = "done"
+                    else:
+                        it["status"] = "queued"
+                        it["queued_at"] = _now()
+            elif st in ("paused", "queued"):
+                if found and st == "paused":
+                    # someone restarted it externally; reflect reality
+                    it["status"] = "downloading"
+                    _ADOPTED[it["id"]] = found[0]
+        _save_locked()
+    threading.Thread(target=_loop, daemon=True, name="nx-dl-controls").start()
+    _log("initialized (max_concurrent=%s, items=%d)" % (_STATE.get("max_concurrent"), len(_STATE["items"])))
+
+
+# ------------------------------------------------------------------ public API used by router
+def start_managed(repo_id=None, filename=None, url=None, speed_limit=None):
+    if repo_id and filename:
+        repo_id = repo_id.strip().strip("/")
+        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo_id):
+            raise ValueError("Invalid repo_id")
+        clean_rel = filename.strip().lstrip("/")
+        bname = os.path.basename(clean_rel)
+        if not bname.lower().endswith(".gguf"):
+            raise ValueError("Filename must end with .gguf")
+        dl_url = "https://huggingface.co/%s/resolve/main/%s" % (
+            urllib.parse.quote(repo_id, safe="/"), urllib.parse.quote(clean_rel, safe="/"))
+    elif url:
+        dl_url = url.strip()
+        if not re.match(r"^https?://", dl_url, re.I):
+            raise ValueError("URL must start with http:// or https://")
+        parsed_path = urllib.parse.urlparse(dl_url).path
+        bname = os.path.basename(filename.strip() if filename else urllib.parse.unquote(parsed_path))
+        if not bname.lower().endswith(".gguf"):
+            raise ValueError("Target filename must end with .gguf")
+        repo_id = repo_id or ""
+    else:
+        raise ValueError("Provide repo_id + filename, or a direct GGUF url")
+    if not bname or "/" in bname or "\\" in bname or ".." in bname:
+        raise ValueError("Invalid target filename")
+    limit = parse_rate(speed_limit) if speed_limit is not None else 0  # new downloads default to Unlimited
+    with _LOCK:
+        for it in _STATE["items"].values():
+            if it.get("basename", "").lower() == bname.lower() and it.get("status") in ("downloading", "queued"):
+                return public_job(it)
+        _SEQ[0] += 1
+        iid = "dl-%d-%d" % (_SEQ[0], int(_now()))
+        it = _new_item(iid, bname, dl_url, os.path.join(MODELS_DIR, bname + ".part"), "huggingface", "queued")
+        it["repo_id"] = repo_id or ""
+        it["filename"] = filename or bname
+        it["speed_limit_bps"] = limit
+        it["queued_at"] = _now()
+        _STATE["items"][iid] = it
+        _request_start_locked(it)
+        return public_job(it)
+
+
+def cancel_managed(jid):
+    with _LOCK:
+        it = _STATE["items"].get(str(jid))
+        if not it:
+            return False
+        if it.get("status") in ("downloading", "queued", "paused"):
+            _stop_worker_locked(it, "cancel")
+            try:
+                if os.path.isfile(it["part_path"]):
+                    os.remove(it["part_path"])
+            except OSError:
+                pass
+            it["status"] = "canceled"
+            it["updated_at"] = _now()
+            _save_locked()
+        return True
+
+
+def list_managed():
+    with _LOCK:
+        items = [public_job(it) for it in _STATE["items"].values() if it.get("source") != "external" or it.get("managed")]
+    items.sort(key=lambda x: x["started_at"], reverse=True)
+    return items[:20]
+
+
+def public_job(it):
+    part = it["part_path"]
+    st = it.get("status")
+    if st == "done":
+        size = int(it.get("final_size") or _size(it["final_path"]) or 0)
+    else:
+        size = _size(part)
+        if size is None:
+            size = int(it.get("final_size") or _size(it["final_path"]) or 0)
+    total = _total_locked(it)
+    speed = int(it.get("speed_bps") or 0) if st == "downloading" else 0
+    return {
+        "id": it["id"],
+        "repo_id": it.get("repo_id") or "",
+        "filename": it.get("filename") or it["basename"],
+        "basename": it["basename"],
+        "url": it.get("url") or "",
+        "status": st,
+        "downloaded": int(size),
+        "total": int(total),
+        "speed_bps": speed,
+        "eta_s": round((total - size) / speed, 1) if (speed > 0 and total > size) else None,
+        "error": it.get("error"),
+        "speed_limit_bps": int(it.get("speed_limit_bps") or 0),
+        "speed_limit_label": rate_label(it.get("speed_limit_bps") or 0),
+        "started_at": it.get("started_at") or _now(),
+        "updated_at": it.get("updated_at") or _now(),
+    }
+
+
+# ------------------------------------------------------------------ controls
+class ControlError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+
+
+def _resolve_locked(key, procs):
+    it = _find_item_locked(key)
+    if it is None:
+        it = _adopt_external_locked(key, procs)
+    if it is None:
+        raise ControlError(404, "Download not found: %s" % key)
+    _refresh_external_locked(it, procs)
+    return it
+
+
+def pause(key):
+    with _LOCK:
+        procs = _all_curl_procs()
+        it = _resolve_locked(key, procs)
+        st = it.get("status")
+        live = _live_worker_locked(it) or (_proc_for_part(it["part_path"], procs) or [None])[0]
+        if st == "paused":
+            return public_job(it)
+        if st == "queued" and not live:
+            it["status"] = "paused"
+            it["updated_at"] = _now()
+            _save_locked()
+            return public_job(it)
+        if st != "downloading" and not live:
+            raise ControlError(409, "Download is %s; only active or queued downloads can be paused" % st)
+        if not it.get("url"):
+            found = _proc_for_part(it["part_path"], procs)
+            if found:
+                it["url"] = _arg_url(found[1])
+        if not _stop_worker_locked(it, "pause"):
+            raise ControlError(500, "Could not stop download worker")
+        _INTENT.pop(it["id"], None)
+        it["status"] = "paused"
+        it["speed_bps"] = 0
+        it["pid"] = None
+        it["updated_at"] = _now()
+        it["paused_at"] = _now()
+        _save_locked()
+        _log("paused %s at %s bytes" % (it["basename"], _size(it["part_path"])))
+        return public_job(it)
+
+
+def resume(key):
+    with _LOCK:
+        procs = _all_curl_procs()
+        it = _resolve_locked(key, procs)
+        st = it.get("status")
+        if st == "downloading" and (_live_worker_locked(it) or _proc_for_part(it["part_path"], procs)):
+            return public_job(it)
+        if st == "queued":
+            return public_job(it)
+        if st not in ("paused", "downloading"):
+            raise ControlError(409, "Download is %s; use Retry for failed downloads" % st)
+        if not it.get("url"):
+            raise ControlError(409, "Source URL unknown; cannot resume")
+        if os.path.isfile(it["final_path"]) and not os.path.isfile(it["part_path"]):
+            raise ControlError(409, "Already downloaded")
+        _request_start_locked(it)
+        _log("resume %s -> %s" % (it["basename"], it["status"]))
+        return public_job(it)
+
+
+def retry(key):
+    with _LOCK:
+        procs = _all_curl_procs()
+        it = _resolve_locked(key, procs)
+        st = it.get("status")
+        if st in ("downloading", "queued") and (_live_worker_locked(it) or st == "queued"):
+            return public_job(it)
+        if st == "done":
+            raise ControlError(409, "Download already completed")
+        if not it.get("url"):
+            found = _proc_for_part(it["part_path"], procs)
+            if found:
+                it["url"] = _arg_url(found[1])
+        if not it.get("url"):
+            raise ControlError(409, "Source URL unknown; cannot retry")
+        it["error"] = None
+        _request_start_locked(it)
+        _log("retry %s -> %s" % (it["basename"], it["status"]))
+        return public_job(it)
+
+
+def set_limit(key, value):
+    lim = parse_rate(value)
+    with _LOCK:
+        procs = _all_curl_procs()
+        it = _resolve_locked(key, procs)
+        prev = int(it.get("speed_limit_bps") or 0)
+        it["speed_limit_bps"] = lim
+        it["limit_user_set"] = True
+        it["updated_at"] = _now()
+        restarted = False
+        if it.get("status") == "downloading":
+            found = None
+            live = _live_worker_locked(it)
+            if not live:
+                found = _proc_for_part(it["part_path"], procs)
+                live = found[0] if found else None
+            current = prev
+            if not it.get("managed") and live:
+                current = _arg_limit(_read_cmdline_args(live))
+            if live and current != lim:
+                if not it.get("url"):
+                    it["url"] = _arg_url(_read_cmdline_args(live))
+                if not _stop_worker_locked(it, "restart"):
+                    raise ControlError(500, "Could not stop download worker to change limit")
+                _INTENT.pop(it["id"], None)
+                if not it.get("url"):
+                    it["status"] = "error"
+                    it["error"] = "Source URL unknown; cannot restart with new limit"
+                else:
+                    _spawn_locked(it)  # curl -C - continues from the .part file
+                    restarted = True
+        _save_locked()
+        _log("limit %s: %s -> %s%s" % (it["basename"], rate_label(prev), rate_label(lim), " (restarted)" if restarted else ""))
+        out = public_job(it)
+        out["restarted"] = restarted
+        return out
+
+
+def get_config():
+    with _LOCK:
+        mc = int(_STATE.get("max_concurrent") or 0)
+        return {
+            "max_concurrent": mc,
+            "max_concurrent_label": "Unlimited" if mc <= 0 else str(mc),
+            "default_speed_limit_bps": 0,
+            "default_speed_limit_label": "Unlimited",
+            "active": _active_count_locked(),
+            "queued": sum(1 for it in _STATE["items"].values() if it.get("status") == "queued"),
+        }
+
+
+def set_config(req):
+    if "max_concurrent" not in req:
+        raise ControlError(400, "Missing max_concurrent")
+    try:
+        mc = _norm_max(req.get("max_concurrent"))
+    except (TypeError, ValueError):
+        raise ControlError(400, "Invalid max_concurrent")
+    with _LOCK:
+        _STATE["max_concurrent"] = mc
+        _save_locked()
+        _schedule_locked(_all_curl_procs())
+    _log("max_concurrent set to %s" % (mc or "unlimited"))
+    return get_config()
+
+
+def enrich(payload):
+    """Annotate /api/downloads entries with control info and add paused/queued/failed tracked items."""
+    if not isinstance(payload, dict):
+        return payload
+    with _LOCK:
+        procs = _all_curl_procs()
+        # observe external downloads so their URL / limit are remembered before anyone pauses them
+        changed = False
+        lst = list(payload.get("downloads") or [])
+        for j in lst:
+            if j.get("source") == "external" and str(j.get("id", "")).startswith("part-") and j.get("status") == "downloading":
+                before = len(_STATE["items"])
+                it = _find_item_locked(j["id"]) or _adopt_external_locked(j["id"], procs)
+                if it is not None:
+                    _refresh_external_locked(it, procs)
+                    if len(_STATE["items"]) != before:
+                        changed = True
+        if changed:
+            _save_locked()
+
+        by_base = {}
+        for it in _STATE["items"].values():
+            by_base[it["basename"].lower()] = it
+        out = []
+        seen = set()
+        # drop filesystem-derived duplicates of a tracked item (e.g. a paused managed .part
+        # that the external scanner still reports because it changed recently)
+        deduped = []
+        tracked_bases = set(by_base)
+        present_bases = set()
+        for j in lst:
+            base = os.path.basename(str(j.get("basename") or j.get("filename") or "")).lower()
+            if str(j.get("id", "")).startswith("part-") and base in tracked_bases:
+                it0 = by_base[base]
+                if any(os.path.basename(str(o.get("basename") or "")).lower() == base and not str(o.get("id", "")).startswith("part-") for o in lst):
+                    continue
+            if base in present_bases and str(j.get("id", "")).startswith("part-"):
+                continue
+            present_bases.add(base)
+            deduped.append(j)
+        lst = deduped
+        for j in lst:
+            j = dict(j)
+            base = os.path.basename(str(j.get("basename") or j.get("filename") or "")).lower()
+            it = _STATE["items"].get(str(j.get("id"))) or by_base.get(base)
+            if it is not None and it.get("status") in ("paused", "queued") and j.get("status") != "done":
+                # tracked paused/queued state wins over filesystem-derived status
+                if not _proc_for_part(it["part_path"], procs):
+                    j["status"] = it["status"]
+                    j["speed_bps"] = 0
+                    j["eta_s"] = None
+            _annotate(j, it, procs)
+            if it is not None:
+                seen.add(it["id"])
+            seen.add(base)
+            out.append(j)
+        # add tracked items that the normal listing does not show (paused external, queued, failed managed)
+        for it in _STATE["items"].values():
+            if it["id"] in seen or it["basename"].lower() in seen:
+                continue
+            st = it.get("status")
+            if st == "done" and it.get("source") == "external":
+                continue
+            if st == "canceled":
+                continue
+            if st == "done" and not it.get("managed"):
+                continue
+            j = public_job(it)
+            j["source"] = "huggingface" if it.get("source") != "external" else "external"
+            j["group"] = _category_for(it["part_path"])
+            j["external"] = it.get("source") == "external"
+            j["path"] = it["part_path"]
+            t = j.get("total") or 0
+            j["percent"] = round(min(100.0, j["downloaded"] * 100.0 / t), 1) if t else (100.0 if st == "done" else 0)
+            _annotate(j, it, procs)
+            out.append(j)
+        counts = {}
+        for j in out:
+            counts[j.get("status")] = counts.get(j.get("status"), 0) + 1
+        payload = dict(payload)
+        payload["downloads"] = out
+        payload["counts"] = counts
+        mc = int(_STATE.get("max_concurrent") or 0)
+        payload["max_concurrent"] = mc
+        payload["default_speed_limit_bps"] = 0
+    return payload
+
+
+def _annotate(j, it, procs):
+    st = j.get("status")
+    lim = None
+    if it is not None:
+        lim = int(it.get("speed_limit_bps") or 0)
+        if not it.get("managed") and st == "downloading" and not it.get("limit_user_set"):
+            found = _proc_for_part(it["part_path"], procs)
+            if found:
+                lim = _arg_limit(found[1])
+        if not j.get("url") and it.get("url"):
+            j["url"] = it["url"]
+    elif j.get("source") == "external" or j.get("external"):
+        pth = j.get("path")
+        if pth and str(pth).endswith(".part"):
+            found = _proc_for_part(pth, procs)
+            if found:
+                lim = _arg_limit(found[1])
+                if not j.get("url"):
+                    j["url"] = _arg_url(found[1])
+    if lim is None:
+        lim = 0
+    j["speed_limit_bps"] = lim
+    j["speed_limit_label"] = rate_label(lim)
+    controllable = st in ("downloading", "queued", "paused", "error", "failed")
+    if j.get("source") == "npu" and it is None:
+        controllable = False
+    j["can_pause"] = controllable and st in ("downloading", "queued")
+    j["can_resume"] = controllable and st == "paused"
+    j["can_retry"] = controllable and st in ("error", "failed")
+    j["cancelable"] = bool(j.get("cancelable")) and st in ("downloading", "queued")
+    if st == "paused":
+        j["speed_bps"] = 0

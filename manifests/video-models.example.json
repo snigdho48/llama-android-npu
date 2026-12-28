@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "models_dir": "/sdcard/Download/ai/video-models",
+  "sd_bin": "/data/local/tmp/sd/sd-cli",
+  "sd_build": "stable-diffusion.cpp master-1281-b76a6c3, Android arm64, SD_VULKAN=ON, SD_WEBM=OFF, SD_WEBP=OFF",
+  "output_note": "This build writes video only as MJPEG .avi (WebM/WebP disabled at build time; .mp4 needs an ffmpeg binary, not installed). Convert .avi to .mp4 later if needed.",
+  "common_flags": "-M vid_gen --backend diffusion=vulkan0 --diffusion-fa --vae-tiling --vae-tile-size 256x256 --threads 6 -o <out>.avi",
+  "shared_files": {
+    "umt5-xxl-encoder-Q5_K_M.gguf": 4145878880,
+    "wan2.2_vae.safetensors": 1409400960,
+    "wan_2.1_vae.safetensors": 253815318
+  },
+  "models": [
+    {
+      "id": "vid:wan2.2-ti2v-5b-npu",
+      "name": "Wan 2.2 TI2V 5B (NPU Q4_0)",
+      "role": "Hexagon NPU Q4_0 text/image-to-video (JiangFeng12/wan22-npu-models)",
+      "tasks": [
+        "t2v",
+        "i2v"
+      ],
+      "params": "5B",
+      "license": "Apache-2.0",
+      "device": "Hexagon NPU (HTP v79)",
+      "files": [
+        "wan2.2-ti2v-5b-q4_0.gguf",
+        "umt5-xxl-encoder-iq4_nl.gguf",
+        "wan2.2_vae.safetensors"
+      ],
+      "args": "--diffusion-model wan2.2-ti2v-5b-q4_0.gguf --vae wan2.2_vae.safetensors --t5xxl umt5-xxl-encoder-iq4_nl.gguf",
+      "defaults": {
+        "width": 640,
+        "height": 384,
+        "frames": 25,
+        "fps": 24,
+        "steps": 20,
+        "cfg_scale": 5,
+        "sampling_method": "euler",
+        "flow_shift": 5,
+        "backend": "npu"
+      },
+      "notes": "Hexagon NPU Q4_0 DiT + IQ4_NL umT5-XXL encoder via /data/local/tmp/sd-npu/sd-cli (HTP v79)."
+    },
+    {
+      "id": "vid:wan2.1-t2v-1.3b-npu",
+      "name": "Wan 2.1 T2V 1.3B (NPU Q4_0)",
+      "role": "Compact Hexagon NPU Q4_0 text-to-video",
+      "tasks": [
+        "t2v"
+      ],
+      "params": "1.3B",
+      "license": "Apache-2.0",
+      "device": "Hexagon NPU (HTP v79)",
+      "files": [
+        "Wan2.1-T2V-1.3B-Q4_0.gguf",
+        "umt5-xxl-encoder-iq4_nl.gguf",
+        "wan_2.1_vae.safetensors"
+      ],
+      "args": "--diffusion-model Wan2.1-T2V-1.3B-Q4_0.gguf --vae wan_2.1_vae.safetensors --t5xxl umt5-xxl-encoder-iq4_nl.gguf",
+      "defaults": {
+        "width": 480,
+        "height": 272,
+        "frames": 21,
+        "fps": 16,
+        "steps": 20,
+        "cfg_scale": 6,
+        "sampling_method": "euler",
+        "flow_shift": 3,
+        "backend": "npu"
+      },
+      "notes": "Hexagon NPU Q4_0 DiT + IQ4_NL umT5-XXL encoder via /data/local/tmp/sd-npu/sd-cli (HTP v79)."
+    },
+    {
+      "id": "vid:fastwan2.2-5b-npu",
+      "name": "FastWan 2.2 TI2V 5B (NPU Q8_0)",
+      "role": "4-step distilled Hexagon NPU Q8_0 text/image-to-video",
+      "tasks": [
+        "t2v",
+        "i2v"
+      ],
+      "params": "5B",
+      "license": "Apache-2.0",
+      "device": "Hexagon NPU (HTP v79)",
+      "files": [
+        "FastWan2.2-TI2V-5B-q8_0.gguf",
+        "umt5-xxl-encoder-iq4_nl.gguf",
+        "wan2.2_vae.safetensors"
+      ],
+      "args": "--diffusion-model FastWan2.2-TI2V-5B-q8_0.gguf --vae wan2.2_vae.safetensors --t5xxl umt5-xxl-encoder-iq4_nl.gguf",
+      "defaults": {
+        "width": 640,
+        "height": 384,
+        "frames": 25,
+        "fps": 24,
+        "steps": 4,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "flow_shift": 5,
+        "backend": "npu"
+      },
+      "notes": "Reuses existing Q8_0 FastWan weights (Hexagon-supported) + IQ4_NL umT5-XXL via /data/local/tmp/sd-npu/sd-cli (HTP v79)."
+    },
+    {
+      "id": "vid:wan2.2-5b-nsfw-lora-npu",
+      "name": "Wan 2.2 5B + NSFW Anime LoRA (NPU Q4_0)",
+      "role": "uncensored (T2V + I2V) on Hexagon NPU",
+      "tasks": [
+        "t2v",
+        "i2v"
+      ],
+      "params": "5B",
+      "license": "Apache-2.0",
+      "uncensored": true,
+      "device": "Hexagon NPU (HTP v79)",
+      "files": [
+        "wan2.2-ti2v-5b-q4_0.gguf",
+        "loras/NSFW-Anime-wan-5B_3.0Pro_lora_rank_128.safetensors",
+        "umt5-xxl-encoder-iq4_nl.gguf",
+        "wan2.2_vae.safetensors"
+      ],
+      "args": "--diffusion-model wan2.2-ti2v-5b-q4_0.gguf --vae wan2.2_vae.safetensors --t5xxl umt5-xxl-encoder-iq4_nl.gguf --lora-model-dir <video-models>/loras",
+      "prompt_suffix": "<lora:NSFW-Anime-wan-5B_3.0Pro_lora_rank_128:0.8>",
+      "defaults": {
+        "width": 640,
+        "height": 384,
+        "frames": 25,
+        "fps": 24,
+        "steps": 20,
+        "cfg_scale": 5,
+        "sampling_method": "euler",
+        "flow_shift": 5,
+        "backend": "npu"
+      },
+      "notes": "NPU version of 'Wan 2.2 5B + NSFW Anime LoRA': Hexagon-native Q4_0 Wan 2.2 TI2V 5B base + IQ4_NL umT5-XXL + existing NSFW Anime LoRA. LoRA application on the NPU sd-cli build not tested (generation checks skipped)."
+    },
+    {
+      "id": "vid:fastwan2.2-5b-nsfw-npu",
+      "name": "FastWan 2.2 5B NSFW (NPU Q8_0)",
+      "role": "uncensored 4-step distilled Hexagon NPU Q8_0 text/image-to-video",
+      "tasks": [
+        "t2v",
+        "i2v"
+      ],
+      "params": "5B",
+      "license": "Apache-2.0",
+      "uncensored": true,
+      "device": "Hexagon NPU (HTP v79)",
+      "files": [
+        "FastWan2.2-TI2V-5B-q8_0.gguf",
+        "loras/NSFW-Anime-wan-5B_3.0Pro_lora_rank_128.safetensors",
+        "umt5-xxl-encoder-iq4_nl.gguf",
+        "wan2.2_vae.safetensors"
+      ],
+      "args": "--diffusion-model FastWan2.2-TI2V-5B-q8_0.gguf --vae wan2.2_vae.safetensors --t5xxl umt5-xxl-encoder-iq4_nl.gguf --lora-model-dir <video-models>/loras",
+      "prompt_suffix": "<lora:NSFW-Anime-wan-5B_3.0Pro_lora_rank_128:0.8>",
+      "defaults": {
+        "width": 640,
+        "height": 384,
+        "frames": 25,
+        "fps": 24,
+        "steps": 4,
+        "cfg_scale": 1,
+        "sampling_method": "euler",
+        "flow_shift": 5,
+        "backend": "npu"
+      },
+      "notes": "4-step FastWan 2.2 TI2V 5B Q8_0 base + IQ4_NL umT5-XXL + existing NSFW Anime LoRA. Reuses installed FastWan Q8_0 weights, VAE, encoder, and LoRA. LoRA application on the NPU sd-cli build not tested (generation checks skipped)."
+    }
+  ],
+  "sd_npu_bin": "/data/local/tmp/sd-npu/sd-cli"
+}

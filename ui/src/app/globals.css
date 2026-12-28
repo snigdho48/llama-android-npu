@@ -1,0 +1,267 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  /* Warm paper light theme */
+  --canvas: #F7F3EC;
+  --surface-1: #FCFAF6;
+  --surface-2: #EFE9DF;
+  --surface-3: #E5DDD0;
+  --overlay: #FFFDF9;
+  --code-bg: #F1EBE1;
+  --border: rgba(42, 36, 31, 0.10);
+  --border-strong: rgba(42, 36, 31, 0.18);
+  --text: #2A241F;
+  --text-2: #5E544A;
+  --text-3: #75695D;
+  --accent: #B4532F;
+  --accent-hover: #9D4525;
+  --accent-soft: rgba(180, 83, 47, 0.12);
+  --on-accent: #FFF9F3;
+  --success: #3F7A38;
+  --warning: #9A6A1E;
+  --danger: #B4473A;
+  --info: #3A5F9E;
+
+  /* Legacy aliases for smooth compatibility */
+  --bg-canvas: var(--canvas);
+  --bg-surface: var(--surface-1);
+  --bg-subtle: var(--surface-2);
+  --border-color: var(--border);
+  --text-primary: var(--text);
+  --text-secondary: var(--text-2);
+  --text-muted: var(--text-3);
+  color-scheme: light;
+}
+
+.dark,
+[data-theme="dark"] {
+  /* Neutral AMOLED black dark theme (previous NX-AI palette, pre-redesign) */
+  --canvas: #0a0a0a;
+  --surface-1: #121212;
+  --surface-2: #1a1a1a;
+  --surface-3: #262626;
+  --overlay: #121212;
+  --code-bg: #0c0c0c;
+  --border: #262626;
+  --border-strong: #404040;
+  --text: #fafafa;
+  --text-2: #a3a3a3;
+  --text-3: #737373;
+  --accent: #fafafa;
+  --accent-hover: #e5e5e5;
+  --accent-soft: rgba(255, 255, 255, 0.08);
+  --on-accent: #0a0a0a;
+  --success: #8DB87A;
+  --warning: #E0B060;
+  --danger: #E07A6A;
+  --info: #8FA8D8;
+
+  --bg-canvas: var(--canvas);
+  --bg-surface: var(--surface-1);
+  --bg-subtle: var(--surface-2);
+  --border-color: var(--border);
+  --text-primary: var(--text);
+  --text-secondary: var(--text-2);
+  --text-muted: var(--text-3);
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-overlay: var(--overlay);
+  --color-code: var(--code-bg);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-fg-2: var(--text-2);
+  --color-fg-3: var(--text-3);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html,
+body {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+  background-color: var(--canvas);
+  color: var(--text);
+  font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+code, pre, kbd, samp, .font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth focus rings */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Motion keyframes */
+@keyframes nxPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes nxFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.nx-pop {
+  animation: nxPopIn 140ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.nx-fade-up {
+  animation: nxFadeUp 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nx-pop,
+  .nx-fade-up {
+    animation: none !important;
+  }
+}
+
+/* Custom warm scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+}
+
+/* Markdown content styling for chat */
+.md-body {
+  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--text);
+}
+.md-body pre {
+  max-width: 100%;
+}
+.md-body p {
+  margin-bottom: 0.7rem;
+}
+.md-body p:last-child {
+  margin-bottom: 0;
+}
+.md-body ul,
+.md-body ol {
+  margin: 0.5rem 0 0.75rem 1.35rem;
+  line-height: 1.62;
+}
+.md-body ul {
+  list-style-type: disc;
+}
+.md-body ol {
+  list-style-type: decimal;
+}
+.md-body li {
+  margin-bottom: 0.25rem;
+}
+.md-body h1,
+.md-body h2,
+.md-body h3 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 1.1rem;
+  margin-bottom: 0.45rem;
+  color: var(--text);
+}
+.md-body h1 { font-size: 1.25rem; }
+.md-body h2 { font-size: 1.125rem; }
+.md-body h3 { font-size: 1rem; }
+.md-body blockquote {
+  border-left: 2.5px solid var(--accent);
+  padding-left: 0.85rem;
+  color: var(--text-2);
+  margin: 0.75rem 0;
+}
+.md-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85rem 0;
+  font-size: 0.85rem;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+}
+.md-body th {
+  background: var(--surface-2);
+  font-weight: 600;
+}
+.md-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-body hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1rem 0;
+}
+
+/* In-chat media generation progress */
+@keyframes nxGenShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.nx-gen-shimmer {
+  background: linear-gradient(110deg, var(--surface-2) 20%, var(--surface-3) 45%, var(--surface-2) 70%);
+  background-size: 200% 100%;
+  animation: nxGenShimmer 2.4s linear infinite;
+}
+@keyframes nxGenIndet {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+.nx-gen-indeterminate {
+  animation: nxGenIndet 1.6s ease-in-out infinite;
+}

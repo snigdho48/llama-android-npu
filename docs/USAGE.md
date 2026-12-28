@@ -1,0 +1,138 @@
+# Usage
+
+[← Back to README](../README.md)
+
+Start NX-AI with `sh /sdcard/Download/ai/start-ai.sh` and open <http://127.0.0.1:8100/admin/> on the phone, or `http://<phone-lan-ip>:8100/admin/` from another device on the same network. Stop it with `sh /sdcard/Download/ai/stop-ai.sh`.
+
+## Chat
+
+![NX-AI Chat](screenshots/chat.png)
+
+- Pick a text, image, or video model from the model selector at the top.
+- Type a message and send it. Text models are loaded on demand the first time they are needed.
+- Attach files with **File**, or use **Web** to search the web and **Agent** for agent-style tasks.
+- **Stop** cancels the current generation immediately, including while the prompt is still being processed. Closing or refreshing the tab lets the job finish.
+- Chats are saved on the phone under `chats/` and listed in the sidebar.
+
+## Dashboard
+
+![NX-AI Dashboard](screenshots/dashboard.png)
+
+The Dashboard shows the active model, serving status, and memory usage with separate **RAM**, **UFS swap**, and **zram** bars, plus CPU / Adreno GPU load, thermals, storage, and live charts.
+
+![Recent Requests with Status column](screenshots/dashboard-requests.png)
+
+**Recent Requests** lists inference requests with a live **Status** column: `Processing`, `Queued`, `Completed`, `Canceled`, or `Failed`. Active rows have a **Cancel** button.
+
+## Models
+
+![Model Library](screenshots/models.png)
+
+- **Installed** lists local text, image, and video models with status, processor, quantization, size, estimated RAM, and context.
+- **Load** loads a model now; **Chat** opens it in Chat; **Configure** edits per-model settings stored in `models.ini` (context size, device, threads, batch sizes, and more).
+- **Rescan** looks for new files in `models/`.
+
+Put text GGUF models in `/sdcard/Download/ai/models/`. NPU-friendly quantizations are listed in [COMPATIBILITY.md](COMPATIBILITY.md#quantizations).
+
+## Discover (Hugging Face)
+
+![Hugging Face Discover](screenshots/discover.png)
+
+Search Hugging Face for GGUF repositories, open a repository to see its files, and download a file directly to the phone. You can also paste an `owner/repo` name or a direct URL. An optional Hugging Face token can be saved in Settings for gated repositories.
+
+## Downloads
+
+![Downloads manager with Pause, speed limit and max concurrency](screenshots/downloads.png)
+
+The **Downloads** tab shows every download with progress, speed, and ETA.
+
+- **Pause** stops an active download and keeps the partial file.
+- **Resume** continues a paused download from where it stopped.
+- **Retry** restarts a failed or stopped download, resuming the partial file when possible.
+- **Speed limit** sets a per-download limit: Unlimited (default), 500 KB/s, 1 MB/s, 2 MB/s, 5 MB/s, 10 MB/s, or a custom value.
+- **Max concurrent downloads** limits how many downloads run at the same time (default 2). Extra downloads wait in the queue.
+
+The same controls are available through the API:
+
+```bash
+curl http://127.0.0.1:8100/api/downloads
+curl http://127.0.0.1:8100/api/downloads/config
+curl -X POST http://127.0.0.1:8100/api/downloads/config -H 'Content-Type: application/json' -d '{"max_concurrent": 2}'
+curl -X POST http://127.0.0.1:8100/api/downloads/pause  -H 'Content-Type: application/json' -d '{"id": "<download-id>"}'
+curl -X POST http://127.0.0.1:8100/api/downloads/resume -H 'Content-Type: application/json' -d '{"id": "<download-id>"}'
+curl -X POST http://127.0.0.1:8100/api/downloads/retry  -H 'Content-Type: application/json' -d '{"id": "<download-id>"}'
+curl -X POST http://127.0.0.1:8100/api/downloads/limit  -H 'Content-Type: application/json' -d '{"id": "<download-id>", "speed_limit_bps": 1048576}'
+```
+
+## Long context and KV swap offload
+
+Per-model context size is set in `models.ini` (`ctx-size`) or from **Configure**. For large contexts (for example 100K–200K+), NX-AI can keep the requested context but place the KV cache in swappable CPU memory (`--no-kv-offload`), which can spill into zram and the UFS swapfile instead of failing to load. On rooted phones the swap-assisted RAM guard also uses cgroup limits and proactive reclaim to keep some main RAM free.
+
+The UFS swapfile requires root; see [INSTALL.md](INSTALL.md#ufs-swap).
+
+## NPU, GPU, and CPU
+
+- Text models default to the Hexagon NPU (`device = HTP0` in `models.ini`).
+- Image and video models use the Hexagon NPU `sd-cli` when the manifest selects the NPU backend, otherwise the Vulkan/CPU `sd-cli`.
+- See [COMPATIBILITY.md](COMPATIBILITY.md) for backend and quantization details.
+
+## OpenAI-compatible API
+
+The API is served on the same port as the UI. If a client disconnects, NX-AI aborts the upstream work, including during prompt processing.
+
+List models:
+
+```bash
+curl http://127.0.0.1:8100/v1/models
+```
+
+Chat completion:
+
+```bash
+curl http://127.0.0.1:8100/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen3.5-4B-heretic.i1-Q4_0",
+    "messages": [{"role": "user", "content": "Explain KV cache offload in one paragraph."}],
+    "max_tokens": 256,
+    "stream": false
+  }'
+```
+
+Streaming:
+
+```bash
+curl -N http://127.0.0.1:8100/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "Qwen3.5-4B-heretic.i1-Q4_0", "messages": [{"role": "user", "content": "Hello"}], "stream": true}'
+```
+
+Text completion:
+
+```bash
+curl http://127.0.0.1:8100/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "Qwen3.5-4B-heretic.i1-Q4_0", "prompt": "Once upon a time", "max_tokens": 64}'
+```
+
+Health:
+
+```bash
+curl http://127.0.0.1:8100/health
+```
+
+Cancel a running request:
+
+```bash
+curl -X POST http://127.0.0.1:8100/api/cancel -H 'Content-Type: application/json' -d '{"request_id": "<request-id>"}'
+```
+
+### Cursor and other OpenAI-compatible clients
+
+In any client that supports a custom OpenAI base URL:
+
+- **Base URL:** `http://<phone-lan-ip>:8100/v1`
+- **API key:** any non-empty value (NX-AI does not require a key)
+- **Model:** a model id from `/v1/models`
+
+The phone and the client must be on the same network, and the router listens on `0.0.0.0` by default.
