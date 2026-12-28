@@ -70,9 +70,9 @@ MODELS_DIR = f"{AI_DIR}/models"
 IMAGE_MODELS_DIR = f"{AI_DIR}/image-models"
 GENERATED_DIR = f"{AI_DIR}/generated"
 IMAGE_MANIFEST_PATH = f"{IMAGE_MODELS_DIR}/image-models.json"
-SD_BIN = os.environ.get("NX_SD_BIN", "/data/local/tmp/sd/sd-cli")
-SD_NPU_BIN = os.environ.get("NX_SD_NPU_BIN", "/data/local/tmp/sd-npu/sd-cli")
-SD_NPU_DIR = os.environ.get("NX_SD_NPU_DIR", os.path.dirname(SD_NPU_BIN) or "/data/local/tmp/sd-npu")
+SD_BIN = "/data/local/tmp/sd/sd-cli"
+SD_NPU_BIN = "/data/local/tmp/sd-npu/sd-cli"
+SD_NPU_DIR = "/data/local/tmp/sd-npu"
 IMAGE_GEN_LOCK = threading.Lock()
 IMAGE_GEN_PROC_LOCK = threading.Lock()
 IMAGE_GEN_PROC = None
@@ -406,10 +406,295 @@ def save_settings(s):
 SETTINGS = load_settings()
 
 def public_settings():
-    return {
+    out = {
         "idle_minutes": SETTINGS.get("idle_minutes", 15),
         "has_hf_token": bool(SETTINGS.get("hf_token")),
     }
+    try:
+        out["storage"] = storage_info()
+        out["models_dir"] = out["storage"]["models_dir"]
+    except Exception:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------- global model download location
+# The global "Model Download Location" (models_dir) is persisted in storage-config.json and applied
+# at runtime without a restart. Derived folders:
+#   mmproj : <models_dir>/mmproj
+#   image  : <parent of models_dir>/image-models when models_dir ends in "models", else <models_dir>/image-models
+#   video  : same rule as image, with "video-models"
+# Models already installed in the default folders stay visible: scanners look in the configured
+# folder first and then in the default folder.
+STORAGE_CONFIG_FILE = f"{AI_DIR}/storage-config.json"
+DEFAULT_MODELS_DIR = MODELS_DIR
+DEFAULT_MMPROJ_DIR = f"{DEFAULT_MODELS_DIR}/mmproj"
+DEFAULT_IMAGE_MODELS_DIR = IMAGE_MODELS_DIR
+DEFAULT_VIDEO_MODELS_DIR = f"{AI_DIR}/video-models"
+STORAGE_LOCK = threading.RLock()
+_STORAGE_CFG = {"models_dir": DEFAULT_MODELS_DIR}
+_STORAGE_BLOCKED = ("/", "/system", "/vendor", "/proc", "/dev", "/sys", "/acct", "/apex", "/odm",
+                    "/product", "/system_ext", "/metadata", "/config", "/debug_ramdisk", "/init",
+                    "/linkerconfig", "/bootstrap-apex")
+
+
+class StorageConfigError(ValueError):
+    pass
+
+
+def _norm_dir(p):
+    p = str(p or "").strip()
+    p = os.path.normpath(p)
+    return p.rstrip("/") or "/"
+
+
+def _same_dir(a, b):
+    try:
+        return _norm_dir(a) == _norm_dir(b)
+    except Exception:
+        return a == b
+
+
+def validate_storage_path(p):
+    if not isinstance(p, str):
+        raise StorageConfigError("models_dir must be a string")
+    p = p.strip()
+    if not p:
+        raise StorageConfigError("Path is empty")
+    if "\0" in p or "\n" in p or "\r" in p:
+        raise StorageConfigError("Path contains invalid characters")
+    if len(p) > 512:
+        raise StorageConfigError("Path is too long")
+    if not p.startswith("/"):
+        raise StorageConfigError("Path must be absolute (start with /)")
+    if ".." in p.split("/"):
+        raise StorageConfigError("Path must not contain '..'")
+    n = os.path.normpath(p).rstrip("/") or "/"
+    real = os.path.realpath(n)
+    for cand in (n, real):
+        c = cand.rstrip("/") or "/"
+        for b in _STORAGE_BLOCKED:
+            if c == b or (b != "/" and c.startswith(b + "/")):
+                raise StorageConfigError(f"Refusing system path: {p}")
+        if c in ("/storage", "/storage/emulated", "/data", "/mnt"):
+            raise StorageConfigError(f"Refusing overly broad path: {p}")
+    if os.path.exists(n) and not os.path.isdir(n):
+        raise StorageConfigError(f"Path exists and is not a directory: {p}")
+    return n
+
+
+def _derive_media_dir(models_dir, name):
+    base = models_dir.rstrip("/")
+    if os.path.basename(base) == "models":
+        return os.path.join(os.path.dirname(base), name)
+    return os.path.join(base, name)
+
+
+def _storage_paths_for(cfg):
+    md = cfg.get("models_dir") or DEFAULT_MODELS_DIR
+    return {
+        "models_dir": md,
+        "mmproj_dir": cfg.get("mmproj_dir") or os.path.join(md, "mmproj"),
+        "image_models_dir": cfg.get("image_models_dir") or _derive_media_dir(md, "image-models"),
+        "video_models_dir": cfg.get("video_models_dir") or _derive_media_dir(md, "video-models"),
+    }
+
+
+def _load_storage_cfg():
+    cfg = {"models_dir": DEFAULT_MODELS_DIR}
+    try:
+        with open(STORAGE_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for k in ("models_dir", "mmproj_dir", "image_models_dir", "video_models_dir"):
+                v = data.get(k)
+                if isinstance(v, str) and v.strip():
+                    try:
+                        cfg[k] = validate_storage_path(v)
+                    except StorageConfigError:
+                        pass
+    except Exception:
+        pass
+    return cfg
+
+
+def _save_storage_cfg(cfg):
+    tmp = STORAGE_CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, STORAGE_CONFIG_FILE)
+
+
+def _ensure_writable_dir(p):
+    try:
+        os.makedirs(p, exist_ok=True)
+    except OSError as e:
+        raise StorageConfigError(f"Could not create directory {p}: {e.strerror or e}")
+    probe = os.path.join(p, ".nx-write-test-%d" % os.getpid())
+    try:
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+        raise StorageConfigError(f"Directory is not writable: {p} ({e.strerror or e})")
+
+
+def apply_storage_paths():
+    """Push the configured folders into every module global used by scanners and downloaders."""
+    global MODELS_DIR, MMPROJ_DIR, IMAGE_MODELS_DIR, IMAGE_MANIFEST_PATH
+    paths = _storage_paths_for(_STORAGE_CFG)
+    MODELS_DIR = paths["models_dir"]
+    MMPROJ_DIR = paths["mmproj_dir"]
+    IMAGE_MODELS_DIR = paths["image_models_dir"]
+    IMAGE_MANIFEST_PATH = os.path.join(IMAGE_MODELS_DIR, "image-models.json")
+    try:
+        if NX_DLC is not None and hasattr(NX_DLC, "set_storage_paths"):
+            NX_DLC.set_storage_paths(models_dir=MODELS_DIR, mmproj_dir=MMPROJ_DIR,
+                                     image_models_dir=IMAGE_MODELS_DIR, video_models_dir=paths["video_models_dir"])
+    except Exception as e:
+        log(f"storage: download controls update failed: {e}")
+    try:
+        if NX_DL is not None and hasattr(NX_DL, "set_storage_paths"):
+            NX_DL.set_storage_paths(image_models_dir=IMAGE_MODELS_DIR, video_models_dir=paths["video_models_dir"])
+    except Exception as e:
+        log(f"storage: downloads scanner update failed: {e}")
+    try:
+        if NX_VIDEO is not None and hasattr(NX_VIDEO, "set_video_models_dir"):
+            NX_VIDEO.set_video_models_dir(paths["video_models_dir"])
+    except Exception as e:
+        log(f"storage: video module update failed: {e}")
+    return paths
+
+
+def _dir_space(p):
+    probe = p
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        st = os.statvfs(probe)
+        return {"free": st.f_frsize * st.f_bavail, "total": st.f_frsize * st.f_blocks}
+    except Exception:
+        return {"free": 0, "total": 0}
+
+
+def _count_models_in(d):
+    try:
+        return sum(1 for fn in os.listdir(d) if not fn.startswith(".") and fn.lower().endswith(".gguf") and "mmproj" not in fn.lower())
+    except OSError:
+        return 0
+
+
+def storage_info():
+    with STORAGE_LOCK:
+        paths = _storage_paths_for(_STORAGE_CFG)
+        cfg = dict(_STORAGE_CFG)
+    sp = _dir_space(paths["models_dir"])
+    scan = model_scan_dirs()
+    return dict(paths, **{
+        "default_models_dir": DEFAULT_MODELS_DIR,
+        "default_mmproj_dir": DEFAULT_MMPROJ_DIR,
+        "default_image_models_dir": DEFAULT_IMAGE_MODELS_DIR,
+        "default_video_models_dir": DEFAULT_VIDEO_MODELS_DIR,
+        "is_default": _same_dir(paths["models_dir"], DEFAULT_MODELS_DIR),
+        "exists": os.path.isdir(paths["models_dir"]),
+        "writable": os.access(paths["models_dir"], os.W_OK) if os.path.isdir(paths["models_dir"]) else False,
+        "free_bytes": sp["free"],
+        "total_bytes": sp["total"],
+        "overrides": {k: cfg[k] for k in ("mmproj_dir", "image_models_dir", "video_models_dir") if cfg.get(k)},
+        "scan_dirs": scan,
+        "models_in_download_dir": _count_models_in(paths["models_dir"]),
+        "config_file": STORAGE_CONFIG_FILE,
+    })
+
+
+def update_storage(req):
+    """Validate, create, persist and apply a new global model download location."""
+    global _STORAGE_CFG
+    req = req or {}
+    with STORAGE_LOCK:
+        new = dict(_STORAGE_CFG)
+        if req.get("reset") in (True, "true", 1, "1"):
+            new = {"models_dir": DEFAULT_MODELS_DIR}
+        else:
+            if "models_dir" in req:
+                new["models_dir"] = validate_storage_path(req.get("models_dir"))
+            for k in ("mmproj_dir", "image_models_dir", "video_models_dir"):
+                if k in req:
+                    v = req.get(k)
+                    if v in (None, "", "default"):
+                        new.pop(k, None)
+                    else:
+                        new[k] = validate_storage_path(v)
+            if "models_dir" not in req and not any(k in req for k in ("mmproj_dir", "image_models_dir", "video_models_dir")):
+                raise StorageConfigError("Missing models_dir")
+        paths = _storage_paths_for(new)
+        for k in ("models_dir", "mmproj_dir", "image_models_dir", "video_models_dir"):
+            _ensure_writable_dir(paths[k])
+        _save_storage_cfg(new)
+        _STORAGE_CFG = new
+        apply_storage_paths()
+    try:
+        refresh_known_models()
+    except Exception:
+        pass
+    notify_events()
+    log("Model download location set to %s" % paths["models_dir"])
+    return storage_info()
+
+
+def model_scan_dirs():
+    out = []
+    for d in (MODELS_DIR, DEFAULT_MODELS_DIR):
+        if d and not any(_same_dir(d, x) for x in out):
+            out.append(d)
+    return out
+
+
+def mmproj_scan_dirs():
+    out = []
+    for d in (MMPROJ_DIR, MODELS_DIR, DEFAULT_MMPROJ_DIR, DEFAULT_MODELS_DIR):
+        if d and not any(_same_dir(d, x) for x in out):
+            out.append(d)
+    return out
+
+
+def image_model_dirs():
+    out = []
+    for d in (IMAGE_MODELS_DIR, DEFAULT_IMAGE_MODELS_DIR):
+        if d and not any(_same_dir(d, x) for x in out):
+            out.append(d)
+    return out
+
+
+def image_model_path(fn):
+    """Resolve an image model file: configured image folder first, then the default folder."""
+    for d in image_model_dirs():
+        fp = os.path.join(d, fn)
+        if os.path.exists(fp):
+            return fp
+    return os.path.join(IMAGE_MODELS_DIR, fn)
+
+
+def init_storage():
+    global _STORAGE_CFG
+    with STORAGE_LOCK:
+        _STORAGE_CFG = _load_storage_cfg()
+        paths = _storage_paths_for(_STORAGE_CFG)
+        for k in ("models_dir", "mmproj_dir"):
+            try:
+                os.makedirs(paths[k], exist_ok=True)
+            except OSError:
+                pass
+        apply_storage_paths()
+    if not _same_dir(paths["models_dir"], DEFAULT_MODELS_DIR):
+        log(f"Model download location: {paths['models_dir']} (default {DEFAULT_MODELS_DIR} still scanned)")
 
 
 # ---------------------------------------------------------------- Hugging Face & Download Manager
@@ -852,24 +1137,31 @@ if NX_DLC is not None:
     DOWNLOADS.cancel = _dlc_cancel
     DOWNLOADS.list = _dlc_list
 
+# Apply the persisted global model download location (storage-config.json) to all scanners/downloaders.
+try:
+    init_storage()
+except Exception as _e:
+    print("storage config init failed:", _e, flush=True)
+
 
 def models_dir_signature():
     sig = []
-    if not os.path.isdir(MODELS_DIR):
-        return ()
-    try:
-        for fn in sorted(os.listdir(MODELS_DIR)):
-            if fn.startswith(".") or not fn.lower().endswith(".gguf"):
-                continue
-            full = os.path.join(MODELS_DIR, fn)
-            try:
-                st = os.stat(full)
-                if os.path.isfile(full):
-                    sig.append((fn, st.st_size, int(st.st_mtime)))
-            except OSError:
-                continue
-    except OSError:
-        pass
+    for d in model_scan_dirs():
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in sorted(os.listdir(d)):
+                if fn.startswith(".") or not fn.lower().endswith(".gguf"):
+                    continue
+                full = os.path.join(d, fn)
+                try:
+                    st = os.stat(full)
+                    if os.path.isfile(full):
+                        sig.append((d, fn, st.st_size, int(st.st_mtime)))
+                except OSError:
+                    continue
+        except OSError:
+            pass
     return tuple(sig)
 
 
@@ -1017,23 +1309,24 @@ def quant_of(mid):
 
 def scan_models():
     models = {}
-    if not os.path.isdir(MODELS_DIR):
-        return models
     _, sections = parse_presets()
-    for fn in sorted(os.listdir(MODELS_DIR)):
+    for scan_dir in model_scan_dirs():
+      if not os.path.isdir(scan_dir):
+        continue
+      for fn in sorted(os.listdir(scan_dir)):
         if not fn.startswith(".") and fn.lower().endswith(".gguf") and "mmproj" not in fn.lower():
-            full = os.path.join(MODELS_DIR, fn)
-            if os.path.isfile(full):
-                mid = fn[:-5]
-                st = os.stat(full)
-                models[mid] = {
-                    "id": mid,
-                    "filename": fn,
-                    "path": full,
-                    "size": st.st_size,
-                    "created": int(st.st_mtime),
-                    "configured": mid in sections,
-                }
+            full = os.path.join(scan_dir, fn)
+            if os.path.isfile(full) and fn[:-5] not in models:
+                  mid = fn[:-5]
+                  st = os.stat(full)
+                  models[mid] = {
+                      "id": mid,
+                      "filename": fn,
+                      "path": full,
+                      "size": st.st_size,
+                      "created": int(st.st_mtime),
+                      "configured": mid in sections,
+                  }
     return models
 
 
@@ -1061,7 +1354,7 @@ def find_mmproj_for(mid, cfg=None):
         candidates += ["mmproj-gemma-4-e2b.gguf"]
     elif ("qwen3.8" in low or "cold-fusion" in low) and "27b" in low:
         candidates += ["mmproj-qwen3.8-27b.gguf"]
-    for folder in (MMPROJ_DIR, MODELS_DIR):
+    for folder in mmproj_scan_dirs():
         if not os.path.isdir(folder):
             continue
         for c in candidates:
@@ -1176,11 +1469,15 @@ def read_storage_info():
 
 
 def load_image_manifest():
-    try:
-        with open(IMAGE_MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"models": []}
+    cands = [IMAGE_MANIFEST_PATH] + [os.path.join(d, "image-models.json") for d in image_model_dirs()]
+    for p in cands:
+        try:
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            continue
+    return {"models": []}
 
 
 def scan_image_models():
@@ -1193,7 +1490,7 @@ def scan_image_models():
         total_bytes = 0
         missing = []
         for fn in req_files:
-            fp = os.path.join(IMAGE_MODELS_DIR, fn)
+            fp = image_model_path(fn)
             pp = fp + ".part"
             if os.path.isfile(fp) and os.path.getsize(fp) > 1024:
                 ready_count += 1
@@ -1533,12 +1830,15 @@ def _ext_prune(live_paths):
 def scan_external_part_downloads(existing=None):
     """Return download entries for active .part files in models/, models/mmproj/, image-models/, video-models/."""
     now = time.time()
-    roots = [
-        ("text", MODELS_DIR),
-        ("mmproj", os.path.join(MODELS_DIR, "mmproj")),
-        ("image", IMAGE_MODELS_DIR),
-        ("video", os.path.join(AI_DIR, "video-models")),
-    ]
+    roots = []
+    _vid_dir = _storage_paths_for(_STORAGE_CFG)["video_models_dir"]
+    for _cat, _dirs in (("text", model_scan_dirs()),
+                        ("mmproj", [d for d in mmproj_scan_dirs() if os.path.basename(d.rstrip("/")) == "mmproj"]),
+                        ("image", image_model_dirs()),
+                        ("video", [_vid_dir, DEFAULT_VIDEO_MODELS_DIR])):
+        for _d in _dirs:
+            if not any(c == _cat and _same_dir(_d, x) for c, x in roots):
+                roots.append((_cat, _d))
     known = set()
     for j in existing or []:
         # Only skip .part files already tracked as an in-progress download (finished catalog
@@ -1672,10 +1972,11 @@ def active_downloads_count():
     except Exception:
         pass
     try:
-        if os.path.isdir(IMAGE_MODELS_DIR):
-            for fn in os.listdir(IMAGE_MODELS_DIR):
-                if fn.endswith(".part"):
-                    cnt += 1
+        for _imd in image_model_dirs():
+            if os.path.isdir(_imd):
+                for fn in os.listdir(_imd):
+                    if fn.endswith(".part"):
+                        cnt += 1
     except Exception:
         pass
     try:
@@ -1765,17 +2066,17 @@ def run_image_generation(req):
 
     cmd = [SD_BIN]
     if args_cfg.get("model"):
-        cmd += ["-m", os.path.join(IMAGE_MODELS_DIR, args_cfg["model"])]
+        cmd += ["-m", image_model_path(args_cfg["model"])]
     if args_cfg.get("diffusion_model"):
-        cmd += ["--diffusion-model", os.path.join(IMAGE_MODELS_DIR, args_cfg["diffusion_model"])]
+        cmd += ["--diffusion-model", image_model_path(args_cfg["diffusion_model"])]
     if args_cfg.get("vae"):
-        cmd += ["--vae", os.path.join(IMAGE_MODELS_DIR, args_cfg["vae"])]
+        cmd += ["--vae", image_model_path(args_cfg["vae"])]
     if args_cfg.get("clip_l"):
-        cmd += ["--clip_l", os.path.join(IMAGE_MODELS_DIR, args_cfg["clip_l"])]
+        cmd += ["--clip_l", image_model_path(args_cfg["clip_l"])]
     if args_cfg.get("t5xxl"):
-        cmd += ["--t5xxl", os.path.join(IMAGE_MODELS_DIR, args_cfg["t5xxl"])]
+        cmd += ["--t5xxl", image_model_path(args_cfg["t5xxl"])]
     if args_cfg.get("llm"):
-        cmd += ["--llm", os.path.join(IMAGE_MODELS_DIR, args_cfg["llm"])]
+        cmd += ["--llm", image_model_path(args_cfg["llm"])]
 
     cmd += [
         "-p", prompt,
@@ -2624,10 +2925,7 @@ class ModelManager:
 # Instead of refusing models larger than available main RAM, place llama-server in
 # cgroup v2 (/sys/fs/cgroup/nx_llm) and proactively reclaim swappable pages into
 # storage swap when MemAvailable drops below RAM_RECLAIM_TRIGGER_MIB.
-try:
-    RAM_RESERVE_MIB = max(0, int(os.environ.get("NX_RAM_RESERVE_MB", "1024")))
-except ValueError:
-    RAM_RESERVE_MIB = 1024
+RAM_RESERVE_MIB = 1024
 RAM_RECLAIM_TRIGGER_MIB = 1536
 RAM_RECLAIM_TARGET_MIB = 1664
 RAM_RECLAIM_CHUNK_BYTES = 256 * 1024 * 1024
@@ -3641,7 +3939,12 @@ class RouterHandler(BaseHTTPRequestHandler):
             ctype = "application/octet-stream"
         elif ctype.startswith("text/") and "charset=" not in ctype:
             ctype += "; charset=utf-8"
-        cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        if immutable:
+            cache = "public, max-age=31536000, immutable"
+        elif full.endswith(".html"):
+            cache = "no-cache, no-store, must-revalidate"
+        else:
+            cache = "no-cache"
         with open(full, "rb") as f:
             data = f.read()
         self._send(200, data, ctype, cache_control=cache)
@@ -4013,6 +4316,9 @@ class RouterHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             return self._send_json(200, public_settings())
 
+        if path in ("/api/storage", "/api/downloads/location"):
+            return self._send_json(200, storage_info())
+
         if path == "/api/hf/search":
             q = (qs.get("q") or [""])[0]
             sort = (qs.get("sort") or ["downloads"])[0]
@@ -4309,9 +4615,8 @@ class RouterHandler(BaseHTTPRequestHandler):
             info = models.get(mid)
             if not info:
                 return self._send_json(404, {"error": "Model not found"})
-            base = os.path.realpath(MODELS_DIR)
             target = os.path.realpath(info["path"])
-            if not target.startswith(base + os.sep):
+            if not any(target.startswith(os.path.realpath(b) + os.sep) for b in model_scan_dirs()):
                 return self._send_json(403, {"error": "Refusing to delete outside models directory"})
             snap = MANAGER.snapshot()
             if snap["loaded_model"] == mid or snap["loading_model"] == mid:
@@ -4325,7 +4630,27 @@ class RouterHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send_json(500, {"error": str(e)})
 
+        if path in ("/api/storage", "/api/downloads/location"):
+            try:
+                return self._send_json(200, dict(update_storage(req), success=True))
+            except StorageConfigError as e:
+                return self._send_json(400, {"error": str(e), "storage": storage_info()})
+            except Exception as e:
+                return self._send_json(500, {"error": f"Could not save download location: {e}"})
+
         if path == "/api/settings":
+            if "models_dir" in req or "reset_models_dir" in req or "storage" in req:
+                sreq = dict(req.get("storage") or {}) if isinstance(req.get("storage"), dict) else {}
+                if "models_dir" in req:
+                    sreq["models_dir"] = req.get("models_dir")
+                if req.get("reset_models_dir") in (True, "true", 1):
+                    sreq["reset"] = True
+                try:
+                    update_storage(sreq)
+                except StorageConfigError as e:
+                    return self._send_json(400, {"error": str(e), "storage": storage_info()})
+                except Exception as e:
+                    return self._send_json(500, {"error": f"Could not save download location: {e}"})
             changed = False
             if "idle_minutes" in req:
                 try:

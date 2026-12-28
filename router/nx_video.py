@@ -33,6 +33,32 @@ import urllib.parse
 AI_DIR = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
 VIDEO_MODELS_DIR = f"{AI_DIR}/video-models"
 VIDEO_MANIFEST_PATH = f"{VIDEO_MODELS_DIR}/video-models.json"
+DEFAULT_VIDEO_MODELS_DIR = VIDEO_MODELS_DIR
+
+
+def set_video_models_dir(path):
+    """Called by ai-router when the global model download location changes."""
+    global VIDEO_MODELS_DIR, VIDEO_MANIFEST_PATH
+    if path:
+        VIDEO_MODELS_DIR = path
+        VIDEO_MANIFEST_PATH = os.path.join(path, "video-models.json")
+
+
+def _video_dirs():
+    out = []
+    for d in (VIDEO_MODELS_DIR, DEFAULT_VIDEO_MODELS_DIR):
+        if d and d not in out:
+            out.append(d)
+    return out
+
+
+def _video_path(rel):
+    """Configured video folder first, then the default folder (keeps installed models usable)."""
+    for d in _video_dirs():
+        fp = os.path.join(d, rel)
+        if os.path.exists(fp) or os.path.exists(fp + ".part"):
+            return fp
+    return os.path.join(VIDEO_MODELS_DIR, rel)
 VIDEO_OUT_DIR = f"{AI_DIR}/generated/video"
 JOBS_PATH = f"{VIDEO_OUT_DIR}/jobs.json"
 SD_BIN = os.environ.get("NX_SD_BIN", "/data/local/tmp/sd/sd-cli")
@@ -73,15 +99,18 @@ def _ensure_dirs():
 
 
 def load_manifest():
-    try:
-        with open(VIDEO_MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"models": []}
+    for p in [VIDEO_MANIFEST_PATH] + [os.path.join(d, "video-models.json") for d in _video_dirs()]:
+        try:
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            continue
+    return {"models": []}
 
 
 def _file_state(rel):
-    fp = os.path.join(VIDEO_MODELS_DIR, rel)
+    fp = _video_path(rel)
     if os.path.isfile(fp) and os.path.getsize(fp) > 1024:
         return "ready", os.path.getsize(fp)
     pp = fp + ".part"
@@ -380,7 +409,7 @@ def _build_cmd(entry, job, backend, out_path):
                "--diffusion-fa", "--vae-tiling", "--vae-tile-size", "256x256", "-t", str(job.get("threads") or 6)]
     lora_dir = None
     for fn in files:
-        full = os.path.join(VIDEO_MODELS_DIR, fn)
+        full = _video_path(fn)
         if fn.startswith("loras/"):
             lora_dir = os.path.dirname(full)
         elif "vae" in os.path.basename(fn).lower():

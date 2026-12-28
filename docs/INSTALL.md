@@ -144,6 +144,10 @@ NX-AI does not bundle binaries. Install them separately:
 
 Use `--llama-dir`, `--sd-dir`, and `--sd-npu-dir` if your binaries live elsewhere, for example in the Termux home on a non-root phone. `scripts/download-image-models.sh` and `scripts/download-video-models.sh` are helper scripts that download the image and video model files listed in the manifests.
 
+## Model download location
+
+By default, text models are stored in `<install-dir>/models` (`/sdcard/Download/ai/models`). To use a different folder, open **Settings → Model Download Location** in the UI or call `POST /api/storage` with `{"models_dir": "<absolute path>"}`. `--dir <path>` changes the install directory itself, and the default models folder follows it (`<install-dir>/models`). See [USAGE.md](USAGE.md#model-download-location).
+
 ## Start and stop
 
 ```bash

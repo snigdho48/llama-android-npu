@@ -51,6 +51,9 @@ The **Downloads** tab shows every download with progress, speed, and ETA.
 - **Retry** restarts a failed or stopped download, resuming the partial file when possible.
 - **Speed limit** sets a per-download limit: Unlimited (default), 500 KB/s, 1 MB/s, 2 MB/s, 5 MB/s, 10 MB/s, or a custom value.
 - **Max concurrent downloads** limits how many downloads run at the same time (default 2). Extra downloads wait in the queue.
+- **Saving to** shows the current global model download folder next to the concurrency setting and links to Settings.
+
+These controls are built into the Downloads tab itself.
 
 The same controls are available through the API:
 
@@ -63,6 +66,28 @@ curl -X POST http://127.0.0.1:8100/api/downloads/resume -H 'Content-Type: applic
 curl -X POST http://127.0.0.1:8100/api/downloads/retry  -H 'Content-Type: application/json' -d '{"id": "<download-id>"}'
 curl -X POST http://127.0.0.1:8100/api/downloads/limit  -H 'Content-Type: application/json' -d '{"id": "<download-id>", "speed_limit_bps": 1048576}'
 ```
+
+## Model download location
+
+**Settings → Model Download Location** sets the global folder for new model downloads and model discovery (default `/sdcard/Download/ai/models`). Enter an absolute path and press **Save**, or use **Reset to Default**. The change applies immediately, without restarting the router. The folder is created if it does not exist, and relative paths or system paths such as `/`, `/system`, `/vendor`, `/proc`, and `/dev` are rejected.
+
+Derived folders:
+
+- Vision projectors (`mmproj`): `<models folder>/mmproj`
+- Image models: `image-models` next to the models folder when it is named `models`, otherwise `<models folder>/image-models`
+- Video models: same rule as image models, using `video-models`
+
+Models already installed in the default folder stay listed and usable after you point downloads to a new folder. The setting is saved in `storage-config.json` in the install directory.
+
+```bash
+curl http://127.0.0.1:8100/api/storage
+curl -X POST http://127.0.0.1:8100/api/storage -H 'Content-Type: application/json' -d '{"models_dir": "/sdcard/AI/models"}'
+curl -X POST http://127.0.0.1:8100/api/storage -H 'Content-Type: application/json' -d '{"reset": true}'
+```
+
+## Hugging Face token
+
+Save an optional Hugging Face token in **Settings → Hugging Face Token** to download gated or private repositories. It is stored on the phone in `router-settings.json`, which is not part of this repository. Do not commit tokens.
 
 ## Long context and KV swap offload
 

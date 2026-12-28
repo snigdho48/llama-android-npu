@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Clock,
@@ -12,6 +12,11 @@ import {
   RefreshCw,
   X,
   AlertCircle,
+  Pause,
+  Play,
+  RotateCcw,
+  Gauge,
+  FolderOpen,
 } from "lucide-react";
 import { formatBytes, formatDuration } from "@/lib/format";
 
@@ -35,6 +40,35 @@ export interface DownloadEntry {
   external?: boolean;
   cancelable?: boolean;
   path?: string;
+  speed_limit_bps?: number;
+  speed_limit_label?: string;
+  can_pause?: boolean;
+  can_resume?: boolean;
+  can_retry?: boolean;
+}
+
+const SPEED_LIMITS: { bps: number; label: string }[] = [
+  { bps: 0, label: "Unlimited" },
+  { bps: 512000, label: "500 KB/s" },
+  { bps: 1048576, label: "1 MB/s" },
+  { bps: 2097152, label: "2 MB/s" },
+  { bps: 5242880, label: "5 MB/s" },
+  { bps: 10485760, label: "10 MB/s" },
+];
+
+function parseCustomLimit(txt: string): number | null {
+  const m = txt.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(k|kb|kb\/s|m|mb|mb\/s)?$/);
+  if (!m) return null;
+  const n = parseFloat(m[1]);
+  const u = m[2] || "k";
+  return Math.round(n * (u.startsWith("m") ? 1048576 : 1024));
+}
+
+function limitLabel(bps: number): string {
+  const k = SPEED_LIMITS.find((l) => l.bps === bps);
+  if (k) return k.label;
+  if (bps >= 1048576) return (bps / 1048576).toFixed(bps % 1048576 ? 1 : 0) + " MB/s";
+  return Math.round(bps / 1024) + " KB/s";
 }
 
 interface DownloadsPayload {
@@ -81,6 +115,95 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
   const [cancelingId, setCancelingId] = useState<string | null>(null);
+  const [maxConcurrent, setMaxConcurrent] = useState<number>(2);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const editingRef = useRef(false);
+  const [downloadDir, setDownloadDir] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      fetch("/api/storage", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (alive && d && typeof d.models_dir === "string") setDownloadDir(d.models_dir);
+        })
+        .catch(() => {});
+    load();
+    const id = setInterval(load, 8000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const r = await fetch("/api/downloads/config", { cache: "no-store" });
+      if (!r.ok) return;
+      const c = await r.json();
+      if (typeof c?.max_concurrent === "number" && !editingRef.current) setMaxConcurrent(c.max_concurrent);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    loadConfig();
+    const id = setInterval(loadConfig, 4000);
+    return () => clearInterval(id);
+  }, [loadConfig]);
+
+  const postJson = async (path: string, body: Record<string, unknown>) => {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j?.error || "HTTP " + r.status);
+    return j;
+  };
+
+  const runAction = async (id: string, path: string, body: Record<string, unknown>) => {
+    setBusyId(id);
+    setActionError(null);
+    try {
+      await postJson(path, body);
+      await poll();
+    } catch (e) {
+      setActionError(path.split("/").pop() + ": " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const changeMaxConcurrent = async (v: number) => {
+    setMaxConcurrent(v);
+    try {
+      const c = await postJson("/api/downloads/config", { max_concurrent: v });
+      if (typeof c?.max_concurrent === "number") setMaxConcurrent(c.max_concurrent);
+    } catch (e) {
+      setActionError("Max concurrent: " + (e instanceof Error ? e.message : String(e)));
+      loadConfig();
+    }
+  };
+
+  const changeLimit = async (d: DownloadEntry, raw: string) => {
+    let bps: number | null;
+    if (raw === "custom") {
+      const txt = window.prompt(
+        "Custom speed limit for this download (e.g. 750 KB/s or 3 MB/s). Plain numbers are KB/s.",
+        ""
+      );
+      bps = txt ? parseCustomLimit(txt) : null;
+      if (bps === null) return;
+    } else {
+      bps = Number(raw);
+    }
+    await runAction(d.id, "/api/downloads/limit", { id: d.id, speed_limit_bps: bps });
+  };
 
   const poll = useCallback(async () => {
     try {
@@ -123,6 +246,7 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
   const counts = useMemo(() => {
     let active = 0;
     let queued = 0;
+    let paused = 0;
     let done = 0;
     let failed = 0;
     let totalBytes = 0;
@@ -132,6 +256,7 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
     for (const d of downloads) {
       if (d.status === "downloading") active++;
       else if (d.status === "queued") queued++;
+      else if (d.status === "paused") paused++;
       else if (d.status === "done") done++;
       else if (d.status === "error" || d.status === "cancelled") failed++;
       if (d.group === "image") image++;
@@ -139,15 +264,15 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
       totalBytes += Number(d.total) || 0;
       downloadedBytes += Number(d.downloaded) || 0;
     }
-    return { active, queued, done, failed, totalBytes, downloadedBytes, image, video };
+    return { active, queued, paused, done, failed, totalBytes, downloadedBytes, image, video };
   }, [downloads]);
 
   const filtered = useMemo(() => {
     const order = (s: string) =>
-      s === "downloading" ? 0 : s === "queued" ? 1 : s === "error" ? 2 : s === "done" ? 3 : 4;
+      s === "downloading" ? 0 : s === "paused" ? 1 : s === "queued" ? 2 : s === "error" ? 3 : s === "done" ? 4 : 5;
     return downloads
       .filter((d) => {
-        if (filter === "active") return d.status === "downloading" || d.status === "queued";
+        if (filter === "active") return d.status === "downloading" || d.status === "queued" || d.status === "paused";
         if (filter === "done") return d.status === "done";
         if (filter === "image") return d.group === "image";
         if (filter === "video") return d.group === "video";
@@ -201,7 +326,7 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
         {(
           [
             { key: "all", label: `All (${downloads.length})` },
-            { key: "active", label: `Active (${counts.active + counts.queued})` },
+            { key: "active", label: `Active (${counts.active + counts.queued + counts.paused})` },
             { key: "done", label: `Completed (${counts.done})` },
             { key: "image", label: `Image (${counts.image})` },
             { key: "video", label: `Video (${counts.video})` },
@@ -219,6 +344,43 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
             {tab.label}
           </button>
         ))}
+      </div>
+
+      {/* Download queue settings */}
+      <div
+        className="flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-surface-1 px-3.5 py-2.5"
+        data-nx-dl-native="1"
+      >
+        <Gauge className="w-3.5 h-3.5 text-fg-3" />
+        <label className="flex items-center gap-2 text-xs font-medium text-fg-2">
+          <span>Max concurrent downloads</span>
+          <select
+            aria-label="Max concurrent downloads"
+            value={String(maxConcurrent)}
+            onFocus={() => (editingRef.current = true)}
+            onBlur={() => (editingRef.current = false)}
+            onChange={(e) => changeMaxConcurrent(Number(e.target.value))}
+            className="px-2 py-1 rounded-lg border border-line bg-surface-2 text-xs text-fg cursor-pointer"
+          >
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="0">Unlimited</option>
+          </select>
+        </label>
+        <span className="text-[11px] text-fg-3">Each download has its own speed limit below.</span>
+        <a
+          href="/admin/settings/#download-location"
+          data-nx-download-location="1"
+          title="Global model download location (change in Settings)"
+          className="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full border border-line bg-surface-2 text-[11px] text-fg-2 hover:text-fg hover:border-accent transition-colors sm:ml-auto"
+        >
+          <FolderOpen className="w-3 h-3 shrink-0 text-fg-3" />
+          <span className="shrink-0">Saving to</span>
+          <span className="font-mono truncate">{downloadDir || "…"}</span>
+        </a>
+        {actionError && <span className="text-[11px] text-danger">{actionError}</span>}
       </div>
 
       {error && (
@@ -292,6 +454,12 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
                         Downloading
                       </span>
                     )}
+                    {d.status === "paused" && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-purple-500/15 text-purple-600 dark:text-purple-300">
+                        <Pause className="w-3.5 h-3.5" />
+                        Paused
+                      </span>
+                    )}
                     {d.status === "queued" && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300">
                         <Clock className="w-3.5 h-3.5" />
@@ -352,6 +520,81 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
                 {d.error && (
                   <div className="mt-2 text-[11px] text-danger font-mono break-all">{d.error}</div>
                 )}
+
+                {(() => {
+                  const st = d.status;
+                  const isPaused = st === "paused";
+                  const showPause = (st === "downloading" || st === "queued") ? (d.source === "npu" ? !!d.can_pause : true) : !!d.can_pause;
+                  const showResume = isPaused || !!d.can_resume;
+                  const showRetry = d.can_retry ?? (st === "error" || st === "failed");
+                  const showLimit = showPause || showResume || showRetry || isPaused || st === "downloading" || st === "queued";
+                  if (!showLimit) return null;
+                  const cur = Number(d.speed_limit_bps) || 0;
+                  const known = SPEED_LIMITS.some((l) => l.bps === cur);
+                  const busy = busyId === d.id;
+                  const btn =
+                    "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50";
+                  return (
+                    <div className="nx-dlc-row mt-2.5 pt-2.5 border-t border-line flex flex-wrap items-center gap-2">
+                      {isPaused && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-500/15 text-purple-600 dark:text-purple-300">
+                          Paused
+                        </span>
+                      )}
+                      {showPause && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => runAction(d.id, "/api/downloads/pause", { id: d.id })}
+                          className={btn + " border-sky-500/40 text-sky-600 dark:text-sky-300 hover:bg-sky-500/10"}
+                        >
+                          <Pause className="w-3 h-3" />
+                          Pause
+                        </button>
+                      )}
+                      {showResume && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => runAction(d.id, "/api/downloads/resume", { id: d.id })}
+                          className={btn + " border-emerald-500/40 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-500/10"}
+                        >
+                          <Play className="w-3 h-3" />
+                          Resume
+                        </button>
+                      )}
+                      {showRetry && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => runAction(d.id, "/api/downloads/retry", { id: d.id })}
+                          className={btn + " border-amber-500/40 text-amber-600 dark:text-amber-300 hover:bg-amber-500/10"}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
+                      <label className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-3">
+                        Speed limit
+                        <select
+                          aria-label={"Speed limit for " + (d.basename || d.filename)}
+                          value={String(cur)}
+                          disabled={busy}
+                          onChange={(e) => changeLimit(d, e.target.value)}
+                          className="nx-dlc-sel px-2 py-1 rounded-lg border border-line bg-surface-2 text-[11px] font-medium normal-case tracking-normal text-fg cursor-pointer"
+                        >
+                          {SPEED_LIMITS.map((l) => (
+                            <option key={l.bps} value={String(l.bps)}>
+                              {l.label}
+                            </option>
+                          ))}
+                          {!known && <option value={String(cur)}>{d.speed_limit_label || limitLabel(cur)}</option>}
+                          <option value="custom">Custom…</option>
+                        </select>
+                      </label>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}

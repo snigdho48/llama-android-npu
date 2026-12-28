@@ -18,16 +18,43 @@ import threading
 import time
 import urllib.parse
 
-AI_DIR = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
+AI_DIR = "/sdcard/Download/ai"
 MODELS_DIR = AI_DIR + "/models"
+DEFAULT_MODELS_DIR = MODELS_DIR
+MMPROJ_DIR = MODELS_DIR + "/mmproj"
+IMAGE_MODELS_DIR = AI_DIR + "/image-models"
+VIDEO_MODELS_DIR = AI_DIR + "/video-models"
+DEFAULT_IMAGE_MODELS_DIR = IMAGE_MODELS_DIR
+DEFAULT_VIDEO_MODELS_DIR = VIDEO_MODELS_DIR
+
+
+def set_storage_paths(models_dir=None, mmproj_dir=None, image_models_dir=None, video_models_dir=None):
+    """Called by ai-router when the global model download location changes (applied immediately)."""
+    global MODELS_DIR, MMPROJ_DIR, IMAGE_MODELS_DIR, VIDEO_MODELS_DIR
+    if models_dir:
+        MODELS_DIR = models_dir
+        MMPROJ_DIR = mmproj_dir or os.path.join(models_dir, "mmproj")
+    elif mmproj_dir:
+        MMPROJ_DIR = mmproj_dir
+    if image_models_dir:
+        IMAGE_MODELS_DIR = image_models_dir
+    if video_models_dir:
+        VIDEO_MODELS_DIR = video_models_dir
+
+
+def _storage_roots():
+    roots = []
+    for d in (MODELS_DIR, MMPROJ_DIR, IMAGE_MODELS_DIR, VIDEO_MODELS_DIR,
+              DEFAULT_MODELS_DIR, os.path.join(DEFAULT_MODELS_DIR, "mmproj"),
+              DEFAULT_IMAGE_MODELS_DIR, DEFAULT_VIDEO_MODELS_DIR):
+        if d and d not in roots:
+            roots.append(d)
+    return roots
 STATE_FILE = AI_DIR + "/download-controls.json"
 LOG_DIR = AI_DIR + "/logs"
 TERMUX_CURL = "/data/data/com.termux/files/usr/bin/curl"
 TERMUX_LIB = "/data/data/com.termux/files/usr/lib"
-try:
-    DEFAULT_MAX_CONCURRENT = max(0, int(os.environ.get("NX_MAX_CONCURRENT_DOWNLOADS", "2")))
-except ValueError:
-    DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_MAX_CONCURRENT = 2
 TICK_S = 1.0
 
 _LOCK = threading.RLock()
@@ -198,7 +225,8 @@ def _proc_for_part(part_path, procs=None):
             cand = out if os.path.isabs(out) else os.path.join(cwd or "", out)
             if os.path.basename(cand) == base and os.path.realpath(os.path.dirname(cand)) == real_dir:
                 return pid, args
-        elif base in " ".join(args):
+        elif base in " ".join(args) and any(a in ("-O", "--remote-name") for a in args)                 and not any("/api/" in a for a in args):
+            # curl -O writes <basename>; never match API client calls whose body merely mentions the file
             return pid, args
     # fall back: whoever holds the file open
     try:
@@ -383,7 +411,7 @@ def _locate_part(key):
     else:
         names.append(key if key.endswith(".part") else key + ".part")
         names.append(os.path.basename(key))
-    roots = [MODELS_DIR, os.path.join(MODELS_DIR, "mmproj"), AI_DIR + "/image-models", AI_DIR + "/video-models"]
+    roots = _storage_roots()
     for root in roots:
         for n in names:
             n = os.path.basename(n)
@@ -452,6 +480,60 @@ def _refresh_external_locked(it, procs):
             it["url"] = u
         if it.get("limit_from_cmdline", True) and not it.get("limit_user_set"):
             it["speed_limit_bps"] = _arg_limit(args)
+
+
+def _is_external_item(it):
+    return it.get("source") == "external" or bool(it.get("external"))
+
+
+def _completed_on_disk(it):
+    """True when the final file exists (non-empty) and the .part file is gone."""
+    final = it.get("final_path") or ""
+    part = it.get("part_path") or ""
+    if not final:
+        return False
+    try:
+        if not os.path.isfile(final) or os.path.getsize(final) <= 0:
+            return False
+    except OSError:
+        return False
+    if part and os.path.exists(part):
+        return False
+    return True
+
+
+def _reconcile_completed_locked():
+    """External downloads whose final file landed (and whose .part is gone) are 'done',
+    even if the state file still holds an old error/paused/downloading entry."""
+    changed = False
+    for it in _STATE["items"].values():
+        if not _is_external_item(it):
+            continue
+        if it.get("status") == "canceled":
+            continue
+        if not _completed_on_disk(it):
+            continue
+        if _PROCS.get(it["id"]) is not None and _PROCS[it["id"]].poll() is None:
+            continue
+        sz = _size(it["final_path"]) or 0
+        if (it.get("status") != "done" or it.get("error") or int(it.get("final_size") or 0) != sz
+                or int(it.get("total") or 0) != sz):
+            if it.get("status") != "done":
+                _log("completed on disk: %s (%d bytes), was %s" % (it["basename"], sz, it.get("status")))
+            it["status"] = "done"
+            it["error"] = None
+            it["final_size"] = sz
+            it["total"] = sz
+            it["downloaded"] = sz
+            it["percent"] = 100.0
+            it["speed_bps"] = 0
+            it["pid"] = None
+            it["updated_at"] = _now()
+            changed = True
+        _ADOPTED.pop(it["id"], None)
+    if changed:
+        _save_locked()
+    return changed
 
 
 # ------------------------------------------------------------------ workers
@@ -707,6 +789,7 @@ def _tick():
     with _LOCK:
         procs = _all_curl_procs()
         _check_workers_locked(procs)
+        _reconcile_completed_locked()
         procs = _all_curl_procs()
         _schedule_locked(procs)
 
@@ -751,6 +834,7 @@ def init(token_fn=None, log_fn=None):
                     # someone restarted it externally; reflect reality
                     it["status"] = "downloading"
                     _ADOPTED[it["id"]] = found[0]
+        _reconcile_completed_locked()
         _save_locked()
     threading.Thread(target=_loop, daemon=True, name="nx-dl-controls").start()
     _log("initialized (max_concurrent=%s, items=%d)" % (_STATE.get("max_concurrent"), len(_STATE["items"])))
@@ -930,6 +1014,12 @@ def retry(key):
         st = it.get("status")
         if st in ("downloading", "queued") and (_live_worker_locked(it) or st == "queued"):
             return public_job(it)
+        if _completed_on_disk(it):
+            it["status"] = "done"
+            it["error"] = None
+            _reconcile_completed_locked()
+            _save_locked()
+            raise ControlError(409, "Download already completed")
         if st == "done":
             raise ControlError(409, "Download already completed")
         if not it.get("url"):
@@ -954,16 +1044,18 @@ def set_limit(key, value):
         it["limit_user_set"] = True
         it["updated_at"] = _now()
         restarted = False
-        if it.get("status") == "downloading":
-            found = None
-            live = _live_worker_locked(it)
-            if not live:
-                found = _proc_for_part(it["part_path"], procs)
-                live = found[0] if found else None
-            current = prev
-            if not it.get("managed") and live:
-                current = _arg_limit(_read_cmdline_args(live))
-            if live and current != lim:
+        live = _live_worker_locked(it)
+        if not live:
+            found = _proc_for_part(it["part_path"], procs)
+            live = found[0] if found else None
+        # A live curl means the transfer is running, whatever stale status the state file holds.
+        if live and it.get("status") in ("error", "failed"):
+            it["status"] = "downloading"
+            it["error"] = None
+        if live and it.get("status") == "downloading":
+            # compare against the limit the running curl was actually started with
+            current = _arg_limit(_read_cmdline_args(live))
+            if current != lim:
                 if not it.get("url"):
                     it["url"] = _arg_url(_read_cmdline_args(live))
                 if not _stop_worker_locked(it, "restart"):
@@ -1015,6 +1107,7 @@ def enrich(payload):
     if not isinstance(payload, dict):
         return payload
     with _LOCK:
+        _reconcile_completed_locked()
         procs = _all_curl_procs()
         # observe external downloads so their URL / limit are remembered before anyone pauses them
         changed = False
@@ -1061,6 +1154,20 @@ def enrich(payload):
                     j["status"] = it["status"]
                     j["speed_bps"] = 0
                     j["eta_s"] = None
+            if it is not None and it.get("status") == "done" and _completed_on_disk(it):
+                sz = int(it.get("final_size") or _size(it["final_path"]) or 0)
+                j["status"] = "done"
+                j["error"] = None
+                j["downloaded"] = sz
+                j["total"] = sz
+                j["percent"] = 100.0
+                j["speed_bps"] = 0
+                j["eta_s"] = None
+            elif (it is not None and j.get("status") in ("error", "failed")
+                  and _proc_for_part(it["part_path"], procs)):
+                # stale error entry but the transfer is actually running: show it as downloading
+                j["status"] = "downloading"
+                j["error"] = None
             _annotate(j, it, procs)
             if it is not None:
                 seen.add(it["id"])
@@ -1071,11 +1178,9 @@ def enrich(payload):
             if it["id"] in seen or it["basename"].lower() in seen:
                 continue
             st = it.get("status")
-            if st == "done" and it.get("source") == "external":
-                continue
             if st == "canceled":
                 continue
-            if st == "done" and not it.get("managed"):
+            if st == "done" and not it.get("managed") and it.get("source") != "external":
                 continue
             j = public_job(it)
             j["source"] = "huggingface" if it.get("source") != "external" else "external"

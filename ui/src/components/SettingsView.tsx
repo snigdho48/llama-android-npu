@@ -1,9 +1,22 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Check, Copy, Cpu, Moon, Power, RefreshCw, Save, Sun } from "lucide-react";
+import { Check, Copy, Cpu, FolderOpen, HardDrive, Moon, Power, RefreshCw, RotateCcw, Save, Sun } from "lucide-react";
+import { formatBytes } from "@/lib/format";
 import { useTelemetry } from "./TelemetryProvider";
 import { copyToClipboard } from "@/lib/format";
+
+interface StorageInfo {
+  models_dir: string;
+  mmproj_dir: string;
+  image_models_dir: string;
+  video_models_dir: string;
+  default_models_dir: string;
+  is_default: boolean;
+  free_bytes: number;
+  total_bytes: number;
+  models_in_download_dir: number;
+}
 
 export function SettingsView() {
   const { status, models, theme, toggleTheme, unloadModel, restartRouter, toast } = useTelemetry();
@@ -14,6 +27,11 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [snippetTab, setSnippetTab] = useState<"curl" | "python">("curl");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [modelsDir, setModelsDir] = useState<string>("");
+  const [storageBusy, setStorageBusy] = useState<"save" | "reset" | null>(null);
+  const [storageMsg, setStorageMsg] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [showPaths, setShowPaths] = useState(false);
 
   useEffect(() => {
     if (status?.idle_minutes != null) {
@@ -27,6 +45,58 @@ export function SettingsView() {
       .then((d) => setHasHfToken(Boolean(d.has_hf_token)))
       .catch(() => {});
   }, []);
+
+  const applyStorage = (st: StorageInfo | null | undefined) => {
+    if (!st) return;
+    setStorage(st);
+    setModelsDir(st.models_dir || "");
+  };
+
+  useEffect(() => {
+    fetch("/api/storage", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => applyStorage(d as StorageInfo))
+      .catch(() => {});
+  }, []);
+
+  const saveModelsDir = async (reset = false) => {
+    const value = modelsDir.trim();
+    if (!reset) {
+      if (!value) {
+        setStorageMsg({ kind: "error", text: "Enter an absolute folder path, e.g. /sdcard/Download/ai/models" });
+        return;
+      }
+      if (!value.startsWith("/")) {
+        setStorageMsg({ kind: "error", text: "Path must be absolute (start with /)" });
+        return;
+      }
+    }
+    setStorageBusy(reset ? "reset" : "save");
+    setStorageMsg(null);
+    try {
+      const res = await fetch("/api/storage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(reset ? { reset: true } : { models_dir: value }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStorageMsg({ kind: "error", text: d.error || "Failed to save download location" });
+        return;
+      }
+      applyStorage(d as StorageInfo);
+      setStorageMsg({
+        kind: "success",
+        text: reset
+          ? `Reset to default: ${d.models_dir}`
+          : `Saved. New downloads go to ${d.models_dir} (applied now, no restart needed).`,
+      });
+    } catch (e) {
+      setStorageMsg({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setStorageBusy(null);
+    }
+  };
 
   const handleSaveToken = async (clear = false) => {
     setSavingToken(true);
@@ -282,6 +352,117 @@ print(resp.choices[0].message.content)`;
       </section>
 
       </div>
+
+      {/* Model Download Location */}
+      <section
+        id="download-location"
+        data-nx-storage-card="1"
+        className="bg-surface-1 rounded-2xl border border-line overflow-hidden"
+      >
+        <div className="px-5 py-3.5 bg-neutral-50/80 dark:bg-neutral-900/60 border-b border-neutral-200/80 dark:border-neutral-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FolderOpen className="w-3.5 h-3.5 text-neutral-500" />
+            <span className="text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-neutral-300">
+              Model Download Location
+            </span>
+          </div>
+          {storage && storage.free_bytes > 0 && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border border-line bg-surface-2 text-fg-2"
+              title={`${formatBytes(storage.free_bytes)} free of ${formatBytes(storage.total_bytes)}`}
+            >
+              <HardDrive className="w-3 h-3" />
+              {formatBytes(storage.free_bytes)} free
+            </span>
+          )}
+        </div>
+        <div className="p-4 sm:p-5 space-y-3">
+          <p className="text-xs text-fg-2">
+            Global folder for new model downloads and model discovery. Models already installed in the default
+            folder stay listed and usable.
+          </p>
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-fg-3" htmlFor="nx-models-dir">
+            Models download folder
+          </label>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              id="nx-models-dir"
+              type="text"
+              inputMode="text"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              value={modelsDir}
+              placeholder={storage?.default_models_dir || "/sdcard/Download/ai/models"}
+              onChange={(e) => {
+                setModelsDir(e.target.value);
+                setStorageMsg(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") saveModelsDir(false);
+              }}
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-line bg-surface-2 text-xs font-mono text-fg placeholder:text-fg-3 focus:outline-none focus:border-accent"
+            />
+            <div className="flex gap-2">
+              <button
+                onClick={() => saveModelsDir(false)}
+                disabled={storageBusy !== null || (storage != null && modelsDir.trim() === storage.models_dir)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-accent text-on-accent hover:bg-accent-hover transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {storageBusy === "save" ? "Saving…" : "Save"}
+              </button>
+              <button
+                onClick={() => saveModelsDir(true)}
+                disabled={storageBusy !== null || Boolean(storage?.is_default)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-line hover:bg-surface-2 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {storageBusy === "reset" ? "Resetting…" : "Reset to Default"}
+              </button>
+            </div>
+          </div>
+          {storageMsg && (
+            <p
+              role="status"
+              className={`text-xs ${storageMsg.kind === "success" ? "text-emerald-500" : "text-red-500"}`}
+            >
+              {storageMsg.text}
+            </p>
+          )}
+          {storage && (
+            <div className="text-[11px] text-fg-3 flex flex-wrap gap-x-3 gap-y-1">
+              <span>
+                Current: <span className="font-mono text-fg-2 break-all">{storage.models_dir}</span>
+                {storage.is_default ? " (default)" : ""}
+              </span>
+              <span>{storage.models_in_download_dir} model{storage.models_in_download_dir === 1 ? "" : "s"} in this folder</span>
+            </div>
+          )}
+          <button
+            onClick={() => setShowPaths((v) => !v)}
+            className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+            aria-expanded={showPaths}
+          >
+            {showPaths ? "Hide" : "Show"} where each download type goes
+          </button>
+          {showPaths && storage && (
+            <dl className="grid grid-cols-1 sm:grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[11px] rounded-xl border border-line bg-surface-2/60 p-3">
+              {([
+                ["Text models", storage.models_dir],
+                ["Vision (mmproj)", storage.mmproj_dir],
+                ["Image models", storage.image_models_dir],
+                ["Video models", storage.video_models_dir],
+              ] as [string, string][]).map(([label, path]) => (
+                <div key={label} className="contents">
+                  <dt className="font-semibold text-fg-2">{label}</dt>
+                  <dd className="font-mono text-fg-3 break-all">{path}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </div>
+      </section>
 
       {/* Hardware & Controls */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5 items-start min-w-0">

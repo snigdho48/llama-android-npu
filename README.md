@@ -14,6 +14,7 @@ NX-AI is an oMLX-style local AI router with a Next.js web UI for Android phones 
 - **OpenAI-compatible API** — `/v1/models`, `/v1/chat/completions`, `/v1/completions`.
 - **Image & video generation** — stable-diffusion.cpp on the Hexagon NPU or Adreno Vulkan.
 - **Hugging Face Discover & Downloads** — search and download models, with Pause / Resume / Retry, a per-download speed limiter, and a max-concurrency setting.
+- **Global model download location** — choose where new models are downloaded and discovered from Settings.
 - **AMOLED black UI** — dark `#0a0a0a` theme designed for AMOLED screens.
 
 ## Screenshots
@@ -57,6 +58,41 @@ sh /sdcard/Download/ai/start-ai.sh
 - From another device on the same Wi-Fi: `http://<phone-lan-ip>:8100/admin/`
 
 All installer options are listed in [docs/INSTALL.md](docs/INSTALL.md).
+
+## Measured Performance (tok/s)
+
+Measured on a RedMagic 10 Pro (Snapdragon 8 Elite, Hexagon NPU / HTP0) with llama.cpp b13574. Full hardware, quantization, and methodology details: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Model | Quant | Context | Prompt processing (tok/s) | Generation (tok/s) | Source |
+|---|---|---|---|---|---|
+| Qwen3.5 9B | Q4_0 | pp512 / tg128 | 2200.02 ± 0.75 | 12.80 ± 0.00 | `llama-bench` |
+| Qwen3.5 0.8B | Q8_0 | 32768 | — | 57.5 | `llama-server` median |
+| Qwen3.5 4B Heretic | Q4_0 | 32768 | 2206 | 18.9 | `llama-server` median |
+| Gemma 4 E2B Heretic | Q4_0 | 100000 | 3869 | 25.8 | `llama-server` median |
+| DeepSeek V4 Pro Qwen3.5 9B Heretic | Q4_0 | 32768 | 1623 | 12.4 | `llama-server` median |
+| Qwen3.5 9B Defiant Fable Heretic | IQ4_NL | 32768 | 980 | 10.2 | `llama-server` median |
+
+## Tokens, API Access & Storage
+
+| What | Where | Notes |
+|---|---|---|
+| **Hugging Face token** | UI: **Settings → Hugging Face Token**. Stored on the phone in `<install-dir>/router-settings.json` (git-ignored). | Optional. Only needed for gated or private repositories; NX-AI sends it as `Authorization: Bearer <token>` to Hugging Face. Never commit a real token. |
+| **OpenAI-compatible API** | `http://<phone-ip>:8100/v1` (on the phone: `http://127.0.0.1:8100/v1`) | Endpoints: `/v1/models`, `/v1/chat/completions`, `/v1/completions`. **No API key is required or checked**; clients that insist on a key can use any non-empty value. The port changes with `install.sh --port`. The API has no authentication, so keep it on a trusted network. |
+| **Model download location** | UI: **Settings → Model Download Location**. API: GET/POST `/api/storage` (also readable via GET `/api/settings`). Stored in `<install-dir>/storage-config.json`. | Default `/sdcard/Download/ai/models`. Vision projectors go to `<models folder>/mmproj`; image and video models go to the sibling `image-models` / `video-models` folders. Changes apply immediately without a restart, and models already in the default folder stay listed. `install.sh --dir <path>` moves the whole install directory (models default to `<install-dir>/models`); there is no separate installer flag for the models folder. |
+
+Examples:
+
+```bash
+# Read the current download location
+curl http://127.0.0.1:8100/api/storage
+
+# Change it (absolute path; created if missing)
+curl -X POST http://127.0.0.1:8100/api/storage -H 'Content-Type: application/json' \
+  -d '{"models_dir": "/sdcard/Download/ai/models"}'
+
+# Reset to the default
+curl -X POST http://127.0.0.1:8100/api/storage -H 'Content-Type: application/json' -d '{"reset": true}'
+```
 
 ## Documentation
 

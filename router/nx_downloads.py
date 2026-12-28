@@ -6,9 +6,34 @@ import re
 import time
 import threading
 
-AI_DIR = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
+AI_DIR = "/sdcard/Download/ai"
 IMG_DIR = AI_DIR + "/image-models"
 VID_DIR = AI_DIR + "/video-models"
+DEFAULT_IMG_DIR = IMG_DIR
+DEFAULT_VID_DIR = VID_DIR
+
+
+def set_storage_paths(image_models_dir=None, video_models_dir=None):
+    """Called by ai-router when the global model download location changes."""
+    global IMG_DIR, VID_DIR
+    if image_models_dir:
+        IMG_DIR = image_models_dir
+    if video_models_dir:
+        VID_DIR = video_models_dir
+
+
+def _group_dirs(group, d):
+    if group == "image":
+        cands = [IMG_DIR, DEFAULT_IMG_DIR]
+    elif group == "video":
+        cands = [VID_DIR, DEFAULT_VID_DIR]
+    else:
+        cands = [d]
+    out = []
+    for c in cands:
+        if c and c not in out:
+            out.append(c)
+    return out
 NPU_LOG = AI_DIR + "/logs/npu-downloads.log"
 NPU_SCRIPT = "/data/local/tmp/sd-npu/download-npu-verified.sh"
 
@@ -110,6 +135,14 @@ def npu_downloads():
     with _LOCK:
         for group, d, fname, repo, expected in NPU_FILES:
             dst = os.path.join(d, fname)
+            # Prefer whichever folder (configured or default) actually holds the file / .part.
+            for _gd in _group_dirs(group, d):
+                _c = os.path.join(_gd, fname)
+                if os.path.exists(_c) or os.path.exists(_c + ".part"):
+                    dst = _c
+                    break
+            else:
+                dst = os.path.join(_group_dirs(group, d)[0], fname)
             part = dst + ".part"
             dsz = _size(dst)
             psz = _size(part)

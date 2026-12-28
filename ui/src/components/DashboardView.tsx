@@ -420,8 +420,25 @@ export function DashboardView() {
           <span className="text-xs text-neutral-400 tabular-nums">{recentRequests.length} recorded</span>
         </div>
         {recentRequests.length === 0 ? (
-          <div className="px-5 py-10 text-center text-xs text-fg-2">
-            No inference requests yet in this session.
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200/80 dark:border-neutral-800 text-[11px] uppercase tracking-wider text-neutral-400">
+                  <th className="px-5 py-3 font-semibold">Model</th>
+                  <th className="px-3 py-3 font-semibold">Mode</th>
+                  <th className="px-3 py-3 font-semibold">Status</th>
+                  <th className="px-3 py-3 font-semibold">TTFT</th>
+                  <th className="px-3 py-3 font-semibold">Prompt</th>
+                  <th className="px-3 py-3 font-semibold">Gen</th>
+                  <th className="px-3 py-3 font-semibold">Tokens</th>
+                  <th className="px-3 py-3 font-semibold">Latency</th>
+                  <th className="px-5 py-3 font-semibold text-right">Time</th>
+                </tr>
+              </thead>
+            </table>
+            <div className="px-5 py-10 text-center text-xs text-fg-2">
+              No inference requests yet in this session.
+            </div>
           </div>
         ) : (
           <div className="overflow-x-auto">

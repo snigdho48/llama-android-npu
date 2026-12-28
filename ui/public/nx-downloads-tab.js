@@ -61,19 +61,15 @@
 
   function view() {
     var els = document.querySelectorAll('[data-nx-native-downloads="1"]');
-    var fallback = null;
     for (var i = 0; i < els.length; i++) {
-      if (!(els[i].querySelector(".grid") && /Total Files/.test(els[i].textContent || ""))) continue;
-      // Prefer the inner Downloads view, which directly owns the card list.
-      if (els[i].querySelector(":scope > .space-y-2\\.5")) return els[i];
-      fallback = fallback || els[i];
+      if (els[i].querySelector(".grid") && /Total Files/.test(els[i].textContent || "")) return els[i];
     }
-    return fallback;
+    return null;
   }
 
   function cards(v) {
     var out = [];
-    var list = v.querySelector(":scope > .space-y-2\\.5") || v.querySelector(".space-y-2\\.5") || null;
+    var list = v.querySelector(":scope > .space-y-2\\.5") || null;
     var nodes = list ? list.children : [];
     for (var i = 0; i < nodes.length; i++) {
       var nameEl = nodes[i].querySelector("span.font-mono");
@@ -189,8 +185,8 @@
       badge.textContent = "Paused";
       row.appendChild(badge);
     }
-    if (job.can_pause) row.appendChild(button("Pause", "pause", function (b) { act(job.id, "/api/downloads/pause", { id: job.id }, b); }));
-    if (job.can_resume) row.appendChild(button("Resume", "resume", function (b) { act(job.id, "/api/downloads/resume", { id: job.id }, b); }));
+    if (job.can_pause || ((job.status === "downloading" || job.status === "queued") && job.source !== "npu")) row.appendChild(button("Pause", "pause", function (b) { act(job.id, "/api/downloads/pause", { id: job.id }, b); }));
+    if (job.can_resume || job.status === "paused") row.appendChild(button("Resume", "resume", function (b) { act(job.id, "/api/downloads/resume", { id: job.id }, b); }));
     if (job.can_retry) row.appendChild(button("Retry", "retry", function (b) { act(job.id, "/api/downloads/retry", { id: job.id }, b); }));
     var lbl = document.createElement("span");
     lbl.className = "nx-dlc-lbl";
@@ -200,7 +196,7 @@
   }
 
   function renderHeader(v) {
-    var bar = v.querySelector(":scope > .flex.items-center.gap-1\\.5.flex-wrap") || v.querySelector(".flex.items-center.gap-1\\.5.flex-wrap");
+    var bar = v.querySelector(":scope > .flex.items-center.gap-1\\.5.flex-wrap");
     if (!bar) return;
     var hdr = bar.querySelector(":scope > .nx-dlc-hdr");
     if (!hdr) {
