@@ -17,6 +17,8 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
+import ssl
 
 AI_DIR = "/sdcard/Download/ai"
 MODELS_DIR = AI_DIR + "/models"
@@ -54,6 +56,9 @@ STATE_FILE = AI_DIR + "/download-controls.json"
 LOG_DIR = AI_DIR + "/logs"
 TERMUX_CURL = "/data/data/com.termux/files/usr/bin/curl"
 TERMUX_LIB = "/data/data/com.termux/files/usr/lib"
+TERMUX_PY = "/data/data/com.termux/files/usr/bin/python3"
+WORKER_SCRIPT = AI_DIR + "/nx_dl_worker.py"
+WORKER_TAG = "nx_dl_worker.py"
 DEFAULT_MAX_CONCURRENT = 2
 TICK_S = 1.0
 
@@ -160,6 +165,18 @@ def _pid_alive(pid):
         return False
 
 
+def _is_worker_args(args):
+    """True for our throttled python worker (nx_dl_worker.py <part> <url> <limit>)."""
+    return bool(args) and any(os.path.basename(a) == WORKER_TAG for a in args[:3])
+
+
+def _worker_part(args):
+    for i, a in enumerate(args[:3]):
+        if os.path.basename(a) == WORKER_TAG and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
 def _all_curl_procs():
     """[(pid, args, cwd)] for curl/wget/aria2 processes."""
     out = []
@@ -174,7 +191,7 @@ def _all_curl_procs():
         if not args:
             continue
         exe = os.path.basename(args[0])
-        if exe not in ("curl", "wget", "aria2c"):
+        if exe not in ("curl", "wget", "aria2c") and not _is_worker_args(args):
             continue
         try:
             cwd = os.readlink("/proc/%s/cwd" % p)
@@ -185,6 +202,8 @@ def _all_curl_procs():
 
 
 def _arg_output(args):
+    if _is_worker_args(args):
+        return _worker_part(args)
     for i, a in enumerate(args):
         if a in ("-o", "--output", "-O") and i + 1 < len(args):
             return args[i + 1]
@@ -201,6 +220,14 @@ def _arg_url(args):
 
 
 def _arg_limit(args):
+    if _is_worker_args(args):
+        for i, a in enumerate(args[:3]):
+            if os.path.basename(a) == WORKER_TAG and i + 3 < len(args):
+                try:
+                    return max(0, int(float(args[i + 3])))
+                except ValueError:
+                    return 0
+        return 0
     for i, a in enumerate(args):
         if a == "--limit-rate" and i + 1 < len(args):
             try:
@@ -245,7 +272,7 @@ def _proc_for_part(part_path, procs=None):
                     continue
                 if tgt.endswith(".part") and os.path.realpath(tgt) == os.path.realpath(part_path):
                     args = _read_cmdline_args(p)
-                    if args and os.path.basename(args[0]) in ("curl", "wget", "aria2c"):
+                    if args and (os.path.basename(args[0]) in ("curl", "wget", "aria2c") or _is_worker_args(args)):
                         return int(p), args
     except OSError:
         pass
@@ -314,6 +341,163 @@ def _category_for(path):
 def external_id_for(part_path):
     return "part-" + _category_for(part_path) + "-" + os.path.basename(part_path)
 
+
+
+# ------------------------------------------------------------------ remote total size
+# Router-managed Hugging Face downloads never learned their total size: the job record had
+# no "total" and no .part.size sidecar was written, so the UI showed "X / ?", 0.0% and no ETA.
+# Resolve the size in the background (never blocking an API request) and remember it.
+_TOTAL_PENDING = {}   # item id -> True while a probe thread runs
+_TOTAL_RETRY = {}     # item id -> (mono time of next allowed probe, failures)
+_SSL_CTX = ssl.create_default_context()
+
+
+def _hf_repo_file(url, repo_id="", filename=""):
+    repo = (repo_id or "").strip().strip("/")
+    fn = (filename or "").strip().lstrip("/")
+    try:
+        u = urllib.parse.urlparse(url or "")
+        if u.netloc.endswith("huggingface.co"):
+            parts = [urllib.parse.unquote(x) for x in u.path.split("/") if x]
+            if len(parts) >= 4 and parts[2] in ("resolve", "blob"):
+                if not repo:
+                    repo = parts[0] + "/" + parts[1]
+                if not fn:
+                    fn = "/".join(parts[4:])
+    except Exception:
+        pass
+    return repo, fn
+
+
+def _probe_headers(url):
+    h = {"User-Agent": "NX-AI-router/1.0", "Accept-Encoding": "identity"}
+    try:
+        tok = _TOKEN_FN[0]() if _TOKEN_FN[0] else None
+    except Exception:
+        tok = None
+    if tok and "huggingface.co" in (url or ""):
+        h["Authorization"] = "Bearer " + tok
+    return h
+
+
+def _probe_total_hf_api(repo, fn):
+    if not repo or not fn or "/" not in repo:
+        return 0
+    sub = fn.rsplit("/", 1)[0] if "/" in fn else ""
+    api = "https://huggingface.co/api/models/%s/tree/main%s" % (
+        urllib.parse.quote(repo, safe="/"), ("/" + urllib.parse.quote(sub, safe="/")) if sub else "")
+    try:
+        req = urllib.request.Request(api, headers=_probe_headers(api))
+        with urllib.request.urlopen(req, timeout=10, context=_SSL_CTX) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return 0
+    if not isinstance(data, list):
+        return 0
+    for e in data:
+        if isinstance(e, dict) and e.get("path") == fn:
+            lfs = e.get("lfs") if isinstance(e.get("lfs"), dict) else {}
+            for v in (lfs.get("size"), e.get("size")):
+                try:
+                    if v and int(v) > 0:
+                        return int(v)
+                except (TypeError, ValueError):
+                    pass
+    return 0
+
+
+def _probe_total_http(url):
+    """HEAD (following redirects) then a 1-byte Range GET. Reads x-linked-size, Content-Range, Content-Length."""
+    if not url or not re.match(r"^https?://", url, re.I):
+        return 0
+    hdrs = _probe_headers(url)
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=10, context=_SSL_CTX) as resp:
+            for k in ("X-Linked-Size", "Content-Length"):
+                v = resp.headers.get(k)
+                if k == "Content-Length" and (resp.headers.get("Content-Encoding") or "").lower() not in ("", "identity"):
+                    continue
+                if v and str(v).strip().isdigit() and int(v) > 0:
+                    return int(v)
+    except Exception:
+        pass
+    try:
+        h2 = dict(hdrs)
+        h2["Range"] = "bytes=0-0"
+        req = urllib.request.Request(url, headers=h2)
+        resp = urllib.request.urlopen(req, timeout=10, context=_SSL_CTX)
+        try:
+            xl = resp.headers.get("X-Linked-Size")
+            if xl and str(xl).strip().isdigit() and int(xl) > 0:
+                return int(xl)
+            cr = resp.headers.get("Content-Range") or ""
+            m = re.search(r"/\s*(\d+)\s*$", cr)
+            if m and int(m.group(1)) > 0:
+                return int(m.group(1))
+            if getattr(resp, "status", None) == 200:
+                cl = resp.headers.get("Content-Length")
+                if cl and str(cl).strip().isdigit() and int(cl) > 0:
+                    return int(cl)
+        finally:
+            resp.close()
+    except Exception:
+        pass
+    return 0
+
+
+def _total_probe_worker(iid, url, repo_id, filename, part_path):
+    total = 0
+    try:
+        repo, fn = _hf_repo_file(url, repo_id, filename)
+        total = _probe_total_hf_api(repo, fn)
+        if total <= 0:
+            total = _probe_total_http(url)
+    except Exception:
+        total = 0
+    with _LOCK:
+        _TOTAL_PENDING.pop(iid, None)
+        if total > 0:
+            _TOTALS[iid] = total
+            it = _STATE["items"].get(iid)
+            if it is not None:
+                it["total"] = total
+                _save_locked()
+            _TOTAL_RETRY.pop(iid, None)
+            try:
+                # sidecar so external scanners / future restarts know the size too
+                if part_path and os.path.isfile(part_path) and not os.path.isfile(part_path + ".size"):
+                    with open(part_path + ".size", "w") as f:
+                        f.write(str(total))
+            except OSError:
+                pass
+            _log("total size for %s: %d bytes" % (os.path.basename(part_path or iid), total))
+        else:
+            fails = _TOTAL_RETRY.get(iid, (0, 0))[1] + 1
+            _TOTAL_RETRY[iid] = (time.monotonic() + min(600.0, 20.0 * (2 ** min(fails - 1, 5))), fails)
+
+
+def _ensure_total_locked(it):
+    """Return known total or start a background probe (0 while unknown)."""
+    t = _total_locked(it)
+    if t:
+        return t
+    st = it.get("status")
+    if st in ("done", "canceled"):
+        return 0
+    iid = it["id"]
+    url = it.get("url") or ""
+    if not url or _TOTAL_PENDING.get(iid):
+        return 0
+    nxt = _TOTAL_RETRY.get(iid)
+    if nxt and time.monotonic() < nxt[0]:
+        return 0
+    _TOTAL_PENDING[iid] = True
+    threading.Thread(target=_total_probe_worker,
+                     args=(iid, url, it.get("repo_id") or "", it.get("filename") or it.get("basename") or "",
+                           it.get("part_path") or ""),
+                     daemon=True, name="nx-dl-total").start()
+    return 0
 
 # ------------------------------------------------------------------ persistence
 def _save_locked():
@@ -547,22 +731,29 @@ def _spawn_locked(it):
         _save_locked()
         return False
     os.makedirs(os.path.dirname(part), exist_ok=True)
-    cmd = [_curl_bin(), "-L", "-C", "-", "--retry", "5", "--retry-delay", "3",
-           "--connect-timeout", "30", "-sS"]
     lim = int(it.get("speed_limit_bps") or 0)
-    if lim > 0:
-        cmd += ["--limit-rate", str(lim)]
     tok = None
     try:
         tok = _TOKEN_FN[0]() if _TOKEN_FN[0] else None
     except Exception:
         tok = None
-    if tok and "huggingface.co" in url:
-        cmd += ["-H", "Authorization: Bearer " + tok]
-    cmd += ["-o", os.path.basename(part), url]
     env = dict(os.environ)
-    if cmd[0] == TERMUX_CURL:
+    if os.path.isfile(WORKER_SCRIPT) and os.path.isfile(TERMUX_PY):
+        # Throttled worker: resumes from the .part size (Range) and hard-caps the rate.
+        cmd = [TERMUX_PY, "-u", WORKER_SCRIPT, os.path.abspath(part), url, str(max(0, lim))]
         env["LD_LIBRARY_PATH"] = TERMUX_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        if tok:
+            env["NX_HF_TOKEN"] = tok
+    else:
+        cmd = [_curl_bin(), "-L", "-C", "-", "--retry", "5", "--retry-delay", "3",
+               "--connect-timeout", "30", "-sS"]
+        if lim > 0:
+            cmd += ["--limit-rate", str(max(1, int(lim * 0.9)))]
+        if tok and "huggingface.co" in url:
+            cmd += ["-H", "Authorization: Bearer " + tok]
+        cmd += ["-o", os.path.basename(part), url]
+        if cmd[0] == TERMUX_CURL:
+            env["LD_LIBRARY_PATH"] = TERMUX_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         errf = open(os.path.join(LOG_DIR, "dl-controls.log"), "ab")
@@ -579,6 +770,7 @@ def _spawn_locked(it):
         return False
     _PROCS[it["id"]] = p
     _ADOPTED.pop(it["id"], None)
+    _SPEED.pop(it["id"], None)  # fresh speed window after a (re)start
     _INTENT.pop(it["id"], None)
     it["managed"] = True
     it["status"] = "downloading"
@@ -768,11 +960,22 @@ def _speed_locked(it, size):
         s.pop(0)
     if mono - ent["last_change"] > 10 or len(s) < 2:
         return 0
-    dt = s[-1][0] - s[0][0]
-    db = s[-1][1] - s[0][1]
+    # smooth: measure over at least ~4 s so one bursty sample cannot spike the readout
+    first = 0
+    for i in range(len(s) - 1):
+        if s[-1][0] - s[i][0] >= 4.0:
+            first = i
+        else:
+            break
+    dt = s[-1][0] - s[first][0]
+    db = s[-1][1] - s[first][1]
     if dt <= 0.2 or db <= 0:
         return 0
-    return int(db / dt)
+    spd = int(db / dt)
+    lim = int(it.get("speed_limit_bps") or 0)
+    if lim > 0 and spd > lim:
+        spd = lim  # the worker hard-caps at lim; never display more than the selection
+    return spd
 
 
 def _schedule_locked(procs):
@@ -785,11 +988,72 @@ def _schedule_locked(procs):
         procs = _all_curl_procs()
 
 
+def _migrate_curl_locked(procs):
+    """Move running curl downloads that have a speed limit onto the throttled worker so the
+    limit is a hard cap. Unlimited downloads keep curl (no cap needed). Continues the .part."""
+    if not (os.path.isfile(WORKER_SCRIPT) and os.path.isfile(TERMUX_PY)):
+        return
+    changed = False
+    for it in list(_STATE["items"].values()):
+        if it.get("status") != "downloading":
+            continue
+        if int(it.get("speed_limit_bps") or 0) <= 0:
+            continue
+        if not os.path.isfile(it.get("part_path") or ""):
+            continue
+        found = _proc_for_part(it["part_path"], procs)
+        if not found or _is_worker_args(found[1]):
+            continue
+        if not it.get("url"):
+            u = _arg_url(found[1])
+            if u:
+                it["url"] = u
+        if not it.get("url"):
+            continue
+        if not _stop_worker_locked(it, "restart"):
+            continue
+        _INTENT.pop(it["id"], None)
+        it["status"] = "downloading"
+        _spawn_locked(it)
+        _log("moved %s to throttled worker (hard cap %s)" % (it["basename"], rate_label(it.get("speed_limit_bps"))))
+        changed = True
+    # external curls with --limit-rate that are not tracked yet
+    tracked = set(os.path.realpath(it.get("part_path") or "") for it in _STATE["items"].values())
+    for pid, args, cwd in procs:
+        if _is_worker_args(args):
+            continue
+        out = _arg_output(args)
+        if not out or not out.endswith(".part"):
+            continue
+        cand = out if os.path.isabs(out) else os.path.join(cwd or "", out)
+        if os.path.realpath(cand) in tracked or not os.path.isfile(cand):
+            continue
+        if _arg_limit(args) <= 0:
+            continue
+        it = _adopt_external_locked(external_id_for(cand), procs)
+        if it is None or it.get("status") != "downloading":
+            continue
+        if not it.get("url"):
+            continue
+        found = _proc_for_part(it["part_path"])
+        if found and not _is_worker_args(found[1]):
+            if not _stop_worker_locked(it, "restart"):
+                continue
+            _INTENT.pop(it["id"], None)
+            _spawn_locked(it)
+            _log("moved external %s to throttled worker (hard cap %s)" % (it["basename"], rate_label(it.get("speed_limit_bps"))))
+            changed = True
+    if changed:
+        _save_locked()
+
+
 def _tick():
     with _LOCK:
         procs = _all_curl_procs()
         _check_workers_locked(procs)
         _reconcile_completed_locked()
+        procs = _all_curl_procs()
+        _migrate_curl_locked(procs)
         procs = _all_curl_procs()
         _schedule_locked(procs)
 
@@ -916,8 +1180,12 @@ def public_job(it):
         size = _size(part)
         if size is None:
             size = int(it.get("final_size") or _size(it["final_path"]) or 0)
-    total = _total_locked(it)
-    speed = int(it.get("speed_bps") or 0) if st == "downloading" else 0
+    total = _ensure_total_locked(it)
+    speed = 0
+    if st == "downloading":
+        speed = _speed_locked(it, int(size))
+        if not speed:
+            speed = int(it.get("speed_bps") or 0)
     return {
         "id": it["id"],
         "repo_id": it.get("repo_id") or "",
@@ -934,7 +1202,25 @@ def public_job(it):
         "speed_limit_label": rate_label(it.get("speed_limit_bps") or 0),
         "started_at": it.get("started_at") or _now(),
         "updated_at": it.get("updated_at") or _now(),
+        "elapsed_s": _elapsed(it, st),
     }
+
+
+def _elapsed(it, st):
+    try:
+        start = float(it.get("started_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not start:
+        return None
+    if st in ("downloading", "queued"):
+        end = _now()
+    else:
+        try:
+            end = float(it.get("paused_at") or it.get("updated_at") or _now())
+        except (TypeError, ValueError):
+            end = _now()
+    return round(max(0.0, end - start), 1)
 
 
 # ------------------------------------------------------------------ controls
@@ -1168,6 +1454,7 @@ def enrich(payload):
                 # stale error entry but the transfer is actually running: show it as downloading
                 j["status"] = "downloading"
                 j["error"] = None
+            _fill_progress(j, it)
             _annotate(j, it, procs)
             if it is not None:
                 seen.add(it["id"])
@@ -1189,6 +1476,7 @@ def enrich(payload):
             j["path"] = it["part_path"]
             t = j.get("total") or 0
             j["percent"] = round(min(100.0, j["downloaded"] * 100.0 / t), 1) if t else (100.0 if st == "done" else 0)
+            _fill_progress(j, it)
             _annotate(j, it, procs)
             out.append(j)
         counts = {}
@@ -1203,11 +1491,48 @@ def enrich(payload):
     return payload
 
 
+
+def _fill_progress(j, it):
+    """Make sure every entry has total, percent, live speed, ETA and elapsed where knowable."""
+    st = j.get("status")
+    size = int(j.get("downloaded") or 0)
+    total = int(j.get("total") or 0)
+    if it is not None:
+        if not total and st != "done":
+            total = _ensure_total_locked(it)
+        if not total and st == "done":
+            total = size
+        if st == "downloading":
+            sp = _speed_locked(it, size)
+            if sp > 0 or not j.get("speed_bps"):
+                j["speed_bps"] = int(sp)
+        if j.get("elapsed_s") is None:
+            j["elapsed_s"] = _elapsed(it, st)
+    if total and int(j.get("total") or 0) != total:
+        j["total"] = total
+    if total > 0:
+        j["percent"] = 100.0 if st == "done" else round(min(100.0, size * 100.0 / total), 1)
+    elif st == "done":
+        j["percent"] = 100.0
+    speed = int(j.get("speed_bps") or 0)
+    if st == "downloading" and speed > 0 and total > size:
+        j["eta_s"] = round((total - size) / speed, 1)
+    elif st != "downloading":
+        j["eta_s"] = None
+    # speed limit selector must always have a value (default Unlimited)
+    if j.get("speed_limit_bps") is None:
+        j["speed_limit_bps"] = 0
+    if not j.get("speed_limit_label"):
+        j["speed_limit_label"] = rate_label(j.get("speed_limit_bps") or 0)
+
 def _annotate(j, it, procs):
     st = j.get("status")
     lim = None
     if it is not None:
-        lim = int(it.get("speed_limit_bps") or 0)
+        try:
+            lim = int(float(it.get("speed_limit_bps") or 0))
+        except (TypeError, ValueError):
+            lim = 0
         if not it.get("managed") and st == "downloading" and not it.get("limit_user_set"):
             found = _proc_for_part(it["part_path"], procs)
             if found:

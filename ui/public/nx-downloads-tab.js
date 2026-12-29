@@ -99,7 +99,8 @@
     var sel = document.createElement("select");
     sel.className = "nx-dlc-sel";
     sel.title = "Speed limit for this download only";
-    var cur = Number(job.speed_limit_bps) || 0;
+    var cur = Number(job.speed_limit_bps);
+    if (!isFinite(cur) || cur < 0) cur = 0; // default Unlimited
     var known = false;
     LIMITS.forEach(function (l) {
       var o = document.createElement("option");
@@ -111,7 +112,7 @@
     if (!known) {
       var o = document.createElement("option");
       o.value = String(cur);
-      o.textContent = job.speed_limit_label || (cur + " B/s");
+      o.textContent = "Custom: " + (job.speed_limit_label || (cur + " B/s"));
       o.selected = true;
       sel.appendChild(o);
     }
@@ -165,6 +166,10 @@
   }
 
   function renderCard(card, job) {
+    // The native React Downloads view already renders Pause / Resume / Retry and the speed
+    // limit selector. Never rebuild or duplicate that row: rewriting it raced with React and
+    // could leave the selector blank.
+    if (card.querySelector('select[aria-label^="Speed limit for "]')) return;
     var row = card.querySelector(":scope > .nx-dlc-row");
     var controllable = job.can_pause || job.can_resume || job.can_retry ||
       job.status === "downloading" || job.status === "queued" || job.status === "paused";

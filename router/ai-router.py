@@ -5117,11 +5117,20 @@ class RouterHandler(BaseHTTPRequestHandler):
                     self.send_response(resp.status)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     client_gone = True
+                # Drop hop-by-hop headers and anything this server sends itself, so clients never
+                # see duplicate Server / Date / Access-Control-Allow-Origin headers (browsers
+                # reject CORS responses that carry more than one ACAO value).
                 for hk, hv in resp.getheaders():
-                    if hk.lower() in ("transfer-encoding", "connection", "keep-alive", "content-length"):
+                    lk = hk.lower()
+                    if lk in ("transfer-encoding", "connection", "keep-alive", "content-length",
+                              "server", "date", "proxy-connection", "upgrade", "te", "trailer"):
+                        continue
+                    if lk.startswith("access-control-"):
                         continue
                     self.send_header(hk, hv)
                 self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
                 if is_stream:
                     self.send_header("Cache-Control", "no-cache")

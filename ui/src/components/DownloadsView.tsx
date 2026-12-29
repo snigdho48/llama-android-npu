@@ -45,6 +45,7 @@ export interface DownloadEntry {
   can_pause?: boolean;
   can_resume?: boolean;
   can_retry?: boolean;
+  elapsed_s?: number | null;
 }
 
 const SPEED_LIMITS: { bps: number; label: string }[] = [
@@ -119,6 +120,9 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const editingRef = useRef(false);
+  // Speed limit the user just picked, per download id. Kept while the request is in flight and
+  // for a few seconds afterwards so polling cannot make the selector jump back or go blank.
+  const [pendingLimits, setPendingLimits] = useState<Record<string, { bps: number; until: number }>>({});
   const [downloadDir, setDownloadDir] = useState<string | null>(null);
 
   useEffect(() => {
@@ -202,7 +206,20 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
     } else {
       bps = Number(raw);
     }
-    await runAction(d.id, "/api/downloads/limit", { id: d.id, speed_limit_bps: bps });
+    const chosen = Number.isFinite(bps) && (bps as number) > 0 ? (bps as number) : 0;
+    setPendingLimits((m) => ({ ...m, [d.id]: { bps: chosen, until: Number.POSITIVE_INFINITY } }));
+    try {
+      await runAction(d.id, "/api/downloads/limit", { id: d.id, speed_limit_bps: chosen });
+    } finally {
+      setPendingLimits((m) => ({ ...m, [d.id]: { bps: chosen, until: Date.now() + 6000 } }));
+    }
+  };
+
+  const effectiveLimit = (d: DownloadEntry): number => {
+    const p = pendingLimits[d.id];
+    if (p && Date.now() < p.until) return p.bps;
+    const raw = Number(d.speed_limit_bps);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0; // default Unlimited
   };
 
   const poll = useCallback(async () => {
@@ -507,11 +524,18 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
                     {formatBytes(d.downloaded)} / {d.total ? formatBytes(d.total) : "?"}
                   </span>
                   <div className="flex items-center gap-3">
-                    {isDl && d.speed_bps != null && d.speed_bps > 0 && (
-                      <span className="font-mono text-fg">{formatBytes(d.speed_bps)}/s</span>
+                    {isDl && (
+                      <span className="font-mono text-fg">
+                        {d.speed_bps != null && d.speed_bps > 0 ? formatBytes(d.speed_bps) + "/s" : "— /s"}
+                      </span>
                     )}
-                    {isDl && d.eta_s != null && d.eta_s > 0 && (
-                      <span className="text-fg-3">ETA {formatDuration(d.eta_s)}</span>
+                    {isDl && (
+                      <span className="text-fg-3">
+                        {d.eta_s != null && d.eta_s > 0 ? "ETA " + formatDuration(d.eta_s) : "ETA —"}
+                      </span>
+                    )}
+                    {(isDl || d.status === "paused" || d.status === "queued") && d.elapsed_s != null && d.elapsed_s >= 0 && (
+                      <span className="text-fg-3">{formatDuration(d.elapsed_s)} elapsed</span>
                     )}
                     <span className="font-mono font-semibold text-fg">{pct.toFixed(1)}%</span>
                   </div>
@@ -529,7 +553,7 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
                   const showRetry = d.can_retry ?? (st === "error" || st === "failed");
                   const showLimit = showPause || showResume || showRetry || isPaused || st === "downloading" || st === "queued";
                   if (!showLimit) return null;
-                  const cur = Number(d.speed_limit_bps) || 0;
+                  const cur = effectiveLimit(d);
                   const known = SPEED_LIMITS.some((l) => l.bps === cur);
                   const busy = busyId === d.id;
                   const btn =
@@ -588,7 +612,11 @@ export function DownloadsView({ onDownloadsChange }: { onDownloadsChange?: (list
                               {l.label}
                             </option>
                           ))}
-                          {!known && <option value={String(cur)}>{d.speed_limit_label || limitLabel(cur)}</option>}
+                          {!known && (
+                            <option value={String(cur)}>
+                              {"Custom: " + (d.speed_limit_label && Number(d.speed_limit_bps) === cur ? d.speed_limit_label : limitLabel(cur))}
+                            </option>
+                          )}
                           <option value="custom">Custom…</option>
                         </select>
                       </label>
