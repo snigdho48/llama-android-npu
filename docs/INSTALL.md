@@ -46,7 +46,7 @@ bash install.sh --serial <adb-serial> --mode root --ufs-swap 16 --yes
 3. Checks for Termux Python 3.8+ (and offers to install it with `pkg` on the phone).
 4. Builds the Next.js UI if npm is available and `ui/out` does not exist yet.
 5. Copies `router/*.py`, `start-ai.sh`, and `stop-ai.sh` into the install directory. Existing `models.ini` and image/video manifests are kept; examples are copied only when missing.
-6. Writes `nx-ai.env` with the chosen port, host, mode, binary paths, RAM reserve, and download concurrency. `start-ai.sh` loads this file.
+6. Writes `nx-ai.env` with the chosen port, host, mode, binary paths, RAM reserve, NPU K cache type, swap settings, and download concurrency. The router reads `nx-ai.env` itself, so the settings also apply when it is started directly. `start-ai.sh` loads this file.
 7. Checks that `llama-server` and `sd-cli` exist at the configured locations and warns if not.
 8. Optionally creates the UFS swapfile (after checking free space), resizes zram, and installs boot scripts.
 9. Prints how to start NX-AI and the URLs to open.
@@ -64,10 +64,11 @@ The installer never stops or restarts a running router unless you pass `--restar
 | `--root` / `--no-root` | — | Shortcuts for `--mode root` / `--mode non-root` |
 | `--ufs-swap <GB>` | unchanged | Create the UFS swapfile, e.g. `16` or `8`. `0` skips. Root only |
 | `--ufs-swap-path <path>` | `/data/local/swapfile` | Swapfile path. Must be a file, never a raw block device or LUN |
-| `--ufs-swap-priority <int>` | `-2` | `swapon` priority, kept below zram so zram fills first |
+| `--ufs-swap-priority <int>` | `32767` | `swapon` priority, above zram so the UFS swapfile fills before compressed RAM swap |
 | `--zram <GB>` | unchanged | Resize zram, e.g. `12`. Root only |
 | `--zram-algo <lz4\|zstd\|lzo-rle>` | unchanged | zram compression algorithm (used together with `--zram`) |
-| `--ram-reserve-mb <MB>` | `1024` | Main RAM the RAM guard tries to keep free |
+| `--ram-reserve-mb <MB>` (alias `--min-free-mb`) | `1024` | Main RAM (MemAvailable, MB) the RAM guard keeps free during and after model loads |
+| `--npu-cache-type-k <type>` | `f16` | K cache type for Hexagon NPU (HTP0) models: `f16`, `q8_0` or `q4_0`. Keep `f16`: a `q8_0` K cache garbles long-context NPU output |
 | `--max-concurrent-downloads <n>` | `2` | Simultaneous downloads for new installs. `0` means unlimited |
 | `--llama-dir <path>` | `/data/local/tmp/llama/llama-b13574` | llama.cpp directory containing `bin/llama-server` |
 | `--sd-dir <path>` | `/data/local/tmp/sd` | stable-diffusion.cpp directory containing the Vulkan/CPU `sd-cli` |
@@ -109,7 +110,8 @@ UFS swap is a swapfile on internal storage. NX-AI uses it as overflow for zram s
 - The installer checks free space on the swapfile's filesystem and requires the requested size plus a 2 GB margin.
 - If the swapfile is already active at the requested size or larger, it is left unchanged. If it is active at a different size, the installer refuses to resize it; run `swapoff` on it yourself first.
 - The swapfile path must be a regular file such as `/data/local/swapfile`. Never point it at a raw UFS LUN (for example LUN 5).
-- Priority defaults to `-2`, below zram (zram typically uses a high priority such as 32758), so compressed RAM swap is used before storage swap.
+- Priority defaults to `32767`, above zram (zram typically uses 32758), so the UFS swapfile fills before zram. Pages swapped to zram stay in RAM (compressed), while pages swapped to the UFS swapfile leave RAM; with zram first, long-context loads pushed free RAM under the 1 GB reserve.
+- If the swapfile is already active at a priority that is not above zram, the boot script, `start-ai.sh` and the router raise it, but only while it holds less than 512 MB (for example right after boot), because changing the priority requires turning the swapfile off and on again.
 
 Check swap status:
 
@@ -129,7 +131,7 @@ On the reference device the layout is 12 GB zram plus a 16 GB UFS swapfile:
 
 `--autostart` (root, Magisk or KernelSU) installs:
 
-- `/data/adb/service.d/nx-ufs-swap.sh` — activates the UFS swapfile at boot if it exists and is not already active.
+- `/data/adb/service.d/nx-ufs-swap.sh` — activates the UFS swapfile at boot if it exists and is not already active, and keeps its priority above zram.
 - `/data/adb/service.d/nx-ai-autostart.sh` — starts the router about 30 seconds after boot.
 
 ## llama.cpp and sd-cli binaries

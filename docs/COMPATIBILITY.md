@@ -80,3 +80,9 @@ sh /sdcard/Download/ai/start-ai.sh
 ```
 
 Root unlocks `/data/local/tmp` binaries, Hexagon DSP access when it is restricted, the UFS swapfile used for long-context KV offload and large models, cgroup-based memory guarding, and boot autostart.
+
+## Long context on the Hexagon NPU
+
+- **K cache type.** Long-context models keep their KV cache in swappable CPU RAM (`--no-kv-offload`). With a `q8_0` K cache in CPU RAM, Hexagon NPU (HTP0) models produced garbled output at long context. NX-AI therefore defaults the NPU K cache to **f16**. The default can be changed with `install.sh --npu-cache-type-k f16|q8_0|q4_0`, or per model with `cache-type-k` in `models.ini`. The K cache type is separate from the weight quantization of the GGUF file.
+- **Spark-X2.5-4B-Heretic-jp Q8_0 at 200K.** This model loads at its full 200K context, but its output is garbled on HTP0 even with the f16 K cache. The same model answers correctly on HTP0 at 8K context when its KV cache stays on the NPU, and on the CPU at 8K. But at 8K on HTP0 with the KV cache moved to CPU RAM (`--no-kv-offload`), its output is garbled too. So the model file is not broken by itself: the problem is Spark-X2.5 on the Hexagon backend whenever its KV cache is kept in CPU RAM, which is what long context needs. Other long-context NPU models tested the same way (Mistral-Nemo 12B, DeepSeek V4 Pro Qwen3.5 9B, Qwen3.5 4B, Gemma 4 E2B, all at 100K) answered correctly. Treat Spark-X2.5-4B at long context on the Hexagon NPU as **broken**; use a short context that keeps the KV cache on the NPU.
+- **RAM reserve.** The router keeps at least 1024 MB of MemAvailable free by default (`install.sh --ram-reserve-mb`). Swap-assisted loads are slower because weights and KV pages are moved to the UFS swapfile while loading.

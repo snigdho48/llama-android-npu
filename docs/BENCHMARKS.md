@@ -44,3 +44,17 @@ Community benchmarks from other devices are welcome via pull requests. Please in
 - Model name, quantization, and context size
 - Prompt processing and generation tok/s, and how they were measured (`llama-bench` settings or `llama-server` timing lines)
 - The raw log excerpt, with personal data removed
+
+## Long-context NPU checks with the RAM reserve (Dec 29, 2026)
+
+Same device, llama.cpp b13574, Hexagon NPU (HTP0), f16 K cache, KV cache in CPU RAM for long contexts, 1024 MB RAM reserve, UFS swapfile at priority 32760 (above zram at 32758). Each model was loaded on demand through the router, then asked "The capital of France is" (completion) and "What is the capital of France? Answer in one word." (chat). tok/s are the `timings` reported by llama-server for those short requests. Minimum MemAvailable is the lowest value sampled during the whole test, including loading.
+
+| Model | Quantization | Context | Load time | Min MemAvailable (MiB) | Generation (tok/s) | Output |
+|---|---|---|---|---|---|---|
+| Mistral-Nemo 12B Thinking Heretic | i1-Q4_0 | 100000 | 472.6 s | 1108 | 7.9 (completion), 8.7 (chat) | Coherent ("Paris") |
+| DeepSeek V4 Pro Qwen3.5 9B Heretic | i1-Q4_0 | 100000 | 14.8 s | 1514 | 9.8 (completion), 8.9 (chat) | Coherent ("Paris") |
+| Qwen3.5 4B Heretic | i1-Q4_0 | 100000 | 7.1 s | 3222 | 13.6 (completion), 14.0 (chat) | Coherent ("Paris") |
+| Gemma 4 E2B Heretic | i1-Q4_0 | 100000 | 6.9 s | 5850 | 37.9 (completion), 37.6 (chat) | Coherent ("Paris") |
+| Spark-X2.5-4B Heretic | Q8_0 | 200000 | 199.3 s | 1528 | 10.1 (completion), 10.6 (chat) | **Garbled** |
+
+All four 100K models stayed above the 1024 MB reserve and phone storage stayed available. Spark-X2.5-4B Q8_0 also stayed above the reserve at 200K, but its output was garbled with the f16 K cache. It answered correctly at 8K context on HTP0 with the KV cache on the NPU, and on the CPU at 8K, but it was garbled at 8K on HTP0 with `--no-kv-offload`. The model itself works; Spark-X2.5 fails on the Hexagon backend when its KV cache is kept in CPU RAM. A CPU-only run at 200K was stopped because prompt processing from swap was too slow to finish (about 0.04 tok/s). See [COMPATIBILITY.md](COMPATIBILITY.md#long-context-on-the-hexagon-npu).

@@ -63,6 +63,17 @@ if [ "$IS_ROOT" -eq 1 ]; then
   if [ -f "$SWAPFILE" ] && ! grep -q "$SWAPFILE" /proc/swaps 2>/dev/null; then
     swapon -p "${NX_UFS_SWAP_PRIORITY:-32767}" "$SWAPFILE" 2>/dev/null || swapon "$SWAPFILE" 2>/dev/null || true
   fi
+  # If the swapfile is active below zram's priority and holds little data (< 512 MB), raise it
+  # above zram so storage swap fills first and swapped pages leave RAM.
+  SWAPPRIO="${NX_UFS_SWAP_PRIORITY:-32767}"
+  if [ -f "$SWAPFILE" ] && [ "$SWAPPRIO" -gt 0 ] 2>/dev/null; then
+    CUR=$(awk -v p="$SWAPFILE" '$1==p {print $5}' /proc/swaps 2>/dev/null)
+    USED=$(awk -v p="$SWAPFILE" '$1==p {print int($4/1024)}' /proc/swaps 2>/dev/null)
+    ZMAX=$(awk 'NR>1 && $1 ~ /zram/ {if ($5>m) m=$5} END {print m+0}' /proc/swaps 2>/dev/null)
+    if [ -n "$CUR" ] && [ "$CUR" -le "$ZMAX" ] && [ -n "$USED" ] && [ "$USED" -lt 512 ]; then
+      swapoff "$SWAPFILE" 2>/dev/null && { swapon -p "$SWAPPRIO" "$SWAPFILE" 2>/dev/null || swapon -p "$CUR" "$SWAPFILE" 2>/dev/null || true; }
+    fi
+  fi
   mkdir -p /data/local/tmp/llama/tmp 2>/dev/null || true
 fi
 

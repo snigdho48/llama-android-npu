@@ -93,6 +93,21 @@ Save an optional Hugging Face token in **Settings → Hugging Face Token** to do
 
 Per-model context size is set in `models.ini` (`ctx-size`) or from **Configure**. For large contexts (for example 100K–200K+), NX-AI can keep the requested context but place the KV cache in swappable CPU memory (`--no-kv-offload`), which can spill into zram and the UFS swapfile instead of failing to load. On rooted phones the swap-assisted RAM guard also uses cgroup limits and proactive reclaim to keep some main RAM free.
 
+### RAM reserve
+
+The router keeps at least **1024 MB** of main RAM free (MemAvailable), during loading and while a model is loaded. Change it with `bash install.sh --ram-reserve-mb 1536` (or `--min-free-mb`), which writes `NX_RAM_RESERVE_MB` to `nx-ai.env`. The minimum accepted value is 256 MB; keeping it below 1024 MB is not recommended.
+
+- Before a long-context load, idle app pages are moved to zram/UFS swap, and the llama-server memory cgroup is capped (4096 MB for long-context loads) so its pages go to swap while the model and KV cache are allocated.
+- If MemAvailable still falls under the reserve, the router reclaims memory in the background. If it falls under half the reserve (512 MB by default), or stays under the reserve for a few seconds, the load is stopped and the error says how much RAM was free.
+- The requested `ctx-size` is never lowered to make a model fit.
+- Loads that spill into the UFS swapfile are slower. For example, Mistral-Nemo 12B at 100K context took about 7-8 minutes to load, and Spark-X2.5 4B at 200K about 3 minutes 20 seconds, compared with about 35 seconds before the cap.
+
+### NPU K cache type
+
+Hexagon NPU models use a **16-bit (f16) K cache** by default. Set another type with `bash install.sh --npu-cache-type-k q8_0` (allowed: `f16`, `q8_0`, `q4_0`; written as `NX_NPU_CACHE_TYPE_K` in `nx-ai.env`), or per model with `cache-type-k` in `models.ini`, which wins over the global setting. This is separate from the weight quantization: a Q8_0 or Q4_0 model file keeps its weights as they are.
+
+A `q8_0` K cache garbles long-context output on the Hexagon NPU when the KV cache is kept in CPU RAM (`--no-kv-offload`), which is why f16 is the default.
+
 The UFS swapfile requires root; see [INSTALL.md](INSTALL.md#ufs-swap).
 
 ## NPU, GPU, and CPU

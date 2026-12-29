@@ -66,6 +66,29 @@ except Exception as _nx_chatfix_err:
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+def _nx_load_env_file():
+    """Read installer settings from nx-ai.env (written by install.sh). Variables already present in
+    the process environment win, so an explicit export still overrides the file."""
+    base = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
+    path = os.environ.get("NX_ENV_FILE", os.path.join(base, "nx-ai.env"))
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k.startswith("NX_") and k not in os.environ:
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_nx_load_env_file()
+
 LLAMA_HOME = os.environ.get("NX_LLAMA_HOME", "/data/local/tmp/llama/llama-b13574")
 LLAMA_SERVER = f"{LLAMA_HOME}/bin/llama-server"
 LLAMA_LIB = f"{LLAMA_HOME}/lib"
@@ -2556,6 +2579,10 @@ class ModelManager:
                     pass
         _set_llm_cgroup_high(None)
         self._cgroup_high_mib = None
+        try:
+            restore_ufs_swap_priority()
+        except Exception:
+            pass
         if self.backend_log:
             try:
                 self.backend_log.close()
@@ -2620,6 +2647,8 @@ class ModelManager:
         user_ctk = str(cfg.get("cache-type-k") or cfg.get("ctk") or "").strip()
         user_ctv = str(cfg.get("cache-type-v") or cfg.get("ctv") or "").strip()
         ctk = user_ctk or (swap_plan.get("cache_type_k") if swap_plan else None)
+        if not ctk and device.upper() in ("HTP0", "HTP") and NPU_CACHE_TYPE_K != "f16":
+            ctk = NPU_CACHE_TYPE_K
         ctv = user_ctv or (swap_plan.get("cache_type_v") if swap_plan else None)
         if swap_plan and swap_plan.get("force_f16_v"):
             ctv = user_ctv or None
@@ -2627,9 +2656,11 @@ class ModelManager:
             cmd += ["-ctk", str(ctk)]
         if ctv:
             cmd += ["-ctv", str(ctv)]
+        if swap_plan and swap_plan.get("no_kv_offload") and "--no-warmup" not in cmd:
+            cmd.append("--no-warmup")
         return cmd
 
-    def ensure_loaded(self, mid, timeout=240):
+    def ensure_loaded(self, mid, timeout=900):
         models = scan_models()
         resolved = resolve_model(mid, models)
         if not resolved:
@@ -2664,6 +2695,11 @@ class ModelManager:
         # the model while keeping at least 1 GiB of main RAM free.
         _cfg_pre, _ = effective_config(mid)
         _needed = model_load_bytes(mid, models[mid], _cfg_pre)
+        # Also count the KV cache at the saved ctx-size (f16 K = 2 bytes/elem unless models.ini
+        # picks another cache type) so a long-context load is refused instead of thrashing swap.
+        _kv_guard_mib = kv_guard_mib(mid, models[mid], _cfg_pre)
+        _needed_weights = _needed
+        _needed += int(_kv_guard_mib * 1024 * 1024)
         _avail = _mem_available_mb()
         _disk_swap_free = _storage_swap_free_mb()
         _refusal = ram_guard_precheck(mid, _needed, _avail, storage_swap_free_mib=_disk_swap_free)
@@ -2681,7 +2717,18 @@ class ModelManager:
             _reclaim_to_swap(1536 * 1024 * 1024, include_apps=True, include_llm=False)
             _avail = _mem_available_mb() or _avail
             _disk_swap_free = _storage_swap_free_mb()
+        if _avail is not None and _avail < RAM_RESERVE_MIB + 2048:
+            _pre_before = _avail
+            for _ in range(4):
+                _reserve_reclaim(RAM_RESERVE_MIB + 2048 - _avail, include_llm=False, aggressive=True)
+                _avail = _mem_available_mb() or _avail
+                if _avail >= RAM_RESERVE_MIB + 2048:
+                    break
+            log("Reserve pre-reclaim before loading %s: MemAvailable %s MiB -> %s MiB (reserve %d MiB)" % (
+                mid, _pre_before, _avail, RAM_RESERVE_MIB))
         _swap_plan = plan_swap_assisted_load(mid, models[mid], _cfg_pre, _avail, _disk_swap_free)
+        if _swap_plan.get("no_kv_offload"):
+            prefer_ufs_swap_for_load(mid)
         if _swap_plan.get("no_kv_offload"):
             log("KV cache plan for %s: ctx=%s kept, est KV=%s -> --no-kv-offload (KV in swappable CPU RAM: RAM + UFS swap + zram), cache types k=%s v=%s (MemAvailable=%s)" % (
                 mid, _swap_plan.get("ctx_size"), _fmt_gib(_swap_plan.get("est_kv_mib")),
@@ -2719,6 +2766,19 @@ class ModelManager:
             self.backend_log.flush()
             log(f"Loading model: {mid} on {cfg.get('device', 'HTP0')}")
             _cg_high_mib = _swap_plan.get("cgroup_high_mib")
+            # Long context with the KV cache in CPU RAM: cap the llama-server cgroup up front so the
+            # kernel pushes its swappable pages to zram/UFS swap while the KV cache is allocated,
+            # instead of letting MemAvailable crash before the reactive guard catches up.
+            if _swap_plan.get("no_kv_offload") and _avail is not None:
+                # Measured on Spark-X2.5 Q8_0 at 200K: a cap near MemAvailable - reserve still let the
+                # 7 GiB CPU KV allocation drive MemAvailable to ~500 MiB, while a 4096 MiB cap kept it
+                # above the reserve by pushing KV pages to swap as they were allocated.
+                _cap = max(RAM_CGROUP_MIN_HIGH_MIB * 4, min(RESERVE_LOAD_CAP_MIB, int(_avail - RAM_RESERVE_MIB - RESERVE_LOAD_MARGIN_MIB)))
+                if _cg_high_mib is None or _cap < _cg_high_mib:
+                    _cg_high_mib = _cap
+                    _swap_plan["cgroup_high_mib"] = _cap
+                    log("Reserve cap for %s: llama cgroup memory.high=%d MiB (MemAvailable=%d MiB, reserve=%d MiB, margin=%d MiB)" % (
+                        mid, _cap, _avail, RAM_RESERVE_MIB, RESERVE_LOAD_MARGIN_MIB))
             _prepare_llm_cgroup(_cg_high_mib)
             self._cgroup_high_mib = _cg_high_mib
             self._swap_plan = _swap_plan
@@ -2744,45 +2804,85 @@ class ModelManager:
         ready = False
         ram_guard_hit = None
         guard_min_avail = None
-        last_reclaim_ts = 0.0
-        low_ram_since = None
-        cur_high_mib = _swap_plan.get("cgroup_high_mib")
-        while time.monotonic() < deadline:
-            # Swap-assisted RAM guard: closed-loop cgroup memory.high + proactive reclaim keeps
-            # >= 1 GiB main RAM free while pushing swappable model pages into UFS swap.
-            _av = _mem_available_mb()
-            _dswap = _storage_swap_free_mb()
-            if _av is not None:
-                guard_min_avail = _av if guard_min_avail is None else min(guard_min_avail, _av)
-                now_m = time.monotonic()
-                if _av < RAM_RECLAIM_TRIGGER_MIB and (now_m - last_reclaim_ts) >= RAM_RECLAIM_COOLDOWN_S:
-                    cur_high_mib = _enforce_ram_reserve_step(_av, cur_high_mib)
-                    self._cgroup_high_mib = cur_high_mib
-                    last_reclaim_ts = now_m
-                    _av = _mem_available_mb() or _av
-                    guard_min_avail = min(guard_min_avail, _av)
-                    _dswap = _storage_swap_free_mb()
-                if _av < RAM_RESERVE_MIB:
-                    if low_ram_since is None:
-                        low_ram_since = now_m
-                else:
-                    low_ram_since = None
-            _low_dur = (time.monotonic() - low_ram_since) if low_ram_since is not None else 0.0
-            if ram_guard_runtime_check(_av, storage_swap_free_mib=_dswap, low_duration_s=_low_dur) and proc.poll() is None:
-                ram_guard_hit = _av
-                err = ("Loading stopped to keep at least 1 GB of RAM free: available RAM fell to %d MiB "
-                       "with storage swap free at %d MiB while loading %s. The NX-AI model process was stopped "
-                       "and its memory released." % (_av, _dswap or 0, mid))
-                log("RAM guard: " + err)
+        reserve_abort = {"reason": None, "min": None}
+        sampler_stop = threading.Event()
+
+        def _stop_proc_for_reserve(reason):
+            log("RAM reserve: " + reason)
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
+                    proc.kill()
+                    proc.wait(timeout=3)
                 except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=3)
-                    except Exception:
-                        pass
+                    pass
+
+        def _reserve_sampler():
+            # Samples MemAvailable every 0.2 s while the model loads, independently of the health poll.
+            # Mitigation order (never lowers ctx-size): reclaim app/system/llama memory to zram + UFS swap,
+            # tighten the llama cgroup memory.high so its swappable CPU pages are pushed out, and keep the
+            # KV cache in swappable CPU RAM (--no-kv-offload, chosen by the plan). Last resort: abort.
+            cur_high = _swap_plan.get("cgroup_high_mib")
+            low_since = None
+            last_action = 0.0
+            mn = None
+            reclaim_busy = {"on": False}
+
+            def _bg_reclaim(deficit, aggressive):
+                try:
+                    _reserve_reclaim(deficit, include_llm=True, aggressive=aggressive)
+                finally:
+                    reclaim_busy["on"] = False
+
+            while not sampler_stop.is_set():
+                av = _mem_available_mb()
+                if av is not None:
+                    mn = av if mn is None else min(mn, av)
+                    reserve_abort["min"] = mn
+                    now_m = time.monotonic()
+                    if av < RAM_RECLAIM_TRIGGER_MIB and now_m - last_action >= 0.3 and not reclaim_busy["on"]:
+                        last_action = now_m
+                        deficit = RAM_RECLAIM_TARGET_MIB - av
+                        # Reclaim synchronously blocks; run it in the background so sampling and the
+                        # hard-floor abort keep working during a fast allocation spike.
+                        reclaim_busy["on"] = True
+                        threading.Thread(target=_bg_reclaim, args=(deficit, av < RAM_RESERVE_MIB + 256), daemon=True).start()
+                        if av < RAM_RESERVE_MIB + 256:
+                            cg_cur = _cgroup_current_mb()
+                            if cg_cur is not None and cg_cur > RAM_CGROUP_MIN_HIGH_MIB:
+                                proposed = max(RAM_CGROUP_MIN_HIGH_MIB, cg_cur - max(256, deficit))
+                                if cur_high is None or proposed < cur_high:
+                                    cur_high = proposed
+                                    _set_llm_cgroup_high(cur_high)
+                                    self._cgroup_high_mib = cur_high
+                    if av < RAM_RESERVE_MIB:
+                        if low_since is None:
+                            low_since = now_m
+                    else:
+                        low_since = None
+                    reason = None
+                    if av < RAM_HARD_FLOOR_MIB:
+                        reason = ("Loading stopped to keep at least %d MiB of RAM free: MemAvailable fell to %d MiB "
+                                  "(hard floor %d MiB) while loading %s." % (RAM_RESERVE_MIB, av, RAM_HARD_FLOOR_MIB, mid))
+                    elif low_since is not None and now_m - low_since >= RAM_RESERVE_GRACE_S:
+                        reason = ("Loading stopped to keep at least %d MiB of RAM free: MemAvailable stayed below the "
+                                  "reserve for %.1fs while loading %s (now %d MiB, lowest %s MiB) even after reclaiming "
+                                  "memory to zram and UFS swap." % (RAM_RESERVE_MIB, now_m - low_since, mid, av, mn))
+                    if reason is None and not _sdcard_alive() and av < RAM_RESERVE_MIB + 512:
+                        reason = ("Loading stopped: shared storage (/sdcard) stopped responding while loading %s "
+                                  "with MemAvailable %d MiB." % (mid, av))
+                    if reason and proc.poll() is None:
+                        reserve_abort["reason"] = reason
+                        _stop_proc_for_reserve(reason)
+                        return
+                sampler_stop.wait(0.2)
+
+        sampler = threading.Thread(target=_reserve_sampler, daemon=True)
+        sampler.start()
+        while time.monotonic() < deadline:
+            if reserve_abort["reason"]:
                 break
             with self.lock:
                 cancelled = gen != self.generation
@@ -2804,42 +2904,54 @@ class ModelManager:
             except Exception:
                 pass
             time.sleep(0.2)
+        sampler_stop.set()
+        sampler.join(timeout=3)
+        guard_min_avail = reserve_abort["min"]
+        if reserve_abort["reason"]:
+            ready = False
+            ram_guard_hit = guard_min_avail
+            err = reserve_abort["reason"] + " The NX-AI model process was stopped and its memory released."
         if not ready and err is None:
             err = f"Timed out after {timeout}s waiting for {mid} to load"
 
         with self.cv:
             if self.loading_model == mid:
                 self.loading_model = None
-            if ready and ram_guard_hit is None and gen == self.generation and self.proc is proc:
+            if ready and gen == self.generation and self.proc is proc:
+                # After load (includes llama-server warmup allocations): restore the reserve or unload.
                 _av = _mem_available_mb()
-                if _av is not None and _av < RAM_RESERVE_MIB:
-                    _reclaim_to_swap(RAM_RECLAIM_CHUNK_BYTES, include_apps=True)
+                _t_end = time.monotonic() + 6.0
+                while _av is not None and _av < RAM_RESERVE_MIB and time.monotonic() < _t_end:
+                    _reserve_reclaim(RAM_RECLAIM_TARGET_MIB - _av, include_llm=True, aggressive=True)
+                    time.sleep(0.3)
                     _av = _mem_available_mb()
-                _dswap = _storage_swap_free_mb()
-                if ram_guard_runtime_check(_av, storage_swap_free_mib=_dswap, low_duration_s=25.0):
+                if _av is not None:
+                    guard_min_avail = _av if guard_min_avail is None else min(guard_min_avail, _av)
+                if _av is not None and _av < RAM_RESERVE_MIB:
                     ready = False
                     ram_guard_hit = _av
-                    err = ("Loading stopped to keep at least 1 GB of RAM free: available RAM was %d MiB "
-                           "with storage swap free at %d MiB right after %s loaded. The model was unloaded "
-                           "and its memory released." % (_av, _dswap or 0, mid))
-                    log("RAM guard: " + err)
+                    err = ("Loading stopped to keep at least %d MiB of RAM free: MemAvailable was %d MiB right after "
+                           "%s loaded and reclaiming memory to zram and UFS swap did not restore the reserve. "
+                           "The model was unloaded and its memory released." % (RAM_RESERVE_MIB, _av, mid))
+                    log("RAM reserve: " + err)
             if ready and gen == self.generation and self.proc is proc:
                 self.current_model = mid
                 self.loaded_at = time.time()
                 self.load_seconds = round(time.time() - self.load_started, 1)
                 self.last_activity = time.monotonic()
+                self._reserve_low_since = None
                 self.cv.notify_all()
                 _av_now = _mem_available_mb()
                 _dswap_used = _storage_swap_used_mb()
-                log(f"Model ready: {mid} ({self.load_seconds}s); MemAvailable={_av_now} MiB (min while loading: {guard_min_avail} MiB); UFS swap used={_dswap_used} MiB")
+                log(f"Model ready: {mid} ({self.load_seconds}s); MemAvailable={_av_now} MiB (min while loading: {guard_min_avail} MiB); UFS swap used={_dswap_used} MiB; reserve={RAM_RESERVE_MIB} MiB")
                 notify_events()
                 return mid
             if self.proc is proc:
                 self._stop_proc_locked()
             if err and "cancelled" not in err and ram_guard_hit is None and guard_min_avail is not None \
                     and guard_min_avail < RAM_RESERVE_MIB:
-                err = ("Loading stopped to keep at least 1 GB of RAM free: %s. Lowest available RAM while "
-                       "loading was %d MiB." % (err, guard_min_avail))
+                err = ("Loading stopped to keep at least %d MiB of RAM free: %s Lowest available RAM while "
+                       "loading was %d MiB." % (RAM_RESERVE_MIB, err, guard_min_avail))
             if err and "cancelled" not in err:
                 self.last_error = err
                 self.last_error_model = mid
@@ -2888,6 +3000,28 @@ class ModelManager:
                 _av = _mem_available_mb()
                 if _av is not None and _av < RAM_RECLAIM_TRIGGER_MIB:
                     self._cgroup_high_mib = _enforce_ram_reserve_step(_av, self._cgroup_high_mib)
+                    _reserve_reclaim(RAM_RECLAIM_TARGET_MIB - _av, include_llm=True, aggressive=(_av < RAM_RESERVE_MIB))
+                    _av = _mem_available_mb()
+                # Keep the reserve after loading too. Only act while no request is running, so an
+                # in-flight answer is never cut off; unload only if the reserve stays breached.
+                if _av is not None and _av < RAM_RESERVE_MIB and self.active_requests == 0:
+                    since = getattr(self, "_reserve_low_since", None)
+                    if since is None:
+                        self._reserve_low_since = now_m
+                    elif now_m - since >= 10.0:
+                        with self.lock:
+                            victim = self.current_model
+                        msg = ("Unloaded %s to keep at least %d MiB of RAM free: MemAvailable stayed at %d MiB "
+                               "for %.0fs after reclaiming memory to zram and UFS swap." % (victim, RAM_RESERVE_MIB, _av, now_m - since))
+                        log("RAM reserve: " + msg)
+                        self.unload()
+                        with self.lock:
+                            self.last_error = msg
+                            self.last_error_model = victim
+                        self._reserve_low_since = None
+                        notify_events()
+                elif _av is not None and _av >= RAM_RESERVE_MIB:
+                    self._reserve_low_since = None
             if now_m - last_idle_check < 10.0:
                 continue
             last_idle_check = now_m
@@ -2930,9 +3064,108 @@ class ModelManager:
 # Instead of refusing models larger than available main RAM, place llama-server in
 # cgroup v2 (/sys/fs/cgroup/nx_llm) and proactively reclaim swappable pages into
 # storage swap when MemAvailable drops below RAM_RECLAIM_TRIGGER_MIB.
-RAM_RESERVE_MIB = 1024
-RAM_RECLAIM_TRIGGER_MIB = 1536
-RAM_RECLAIM_TARGET_MIB = 1664
+def _nx_env_int(*names, default):
+    for n in names:
+        v = os.environ.get(n)
+        if v is None or str(v).strip() == "":
+            continue
+        try:
+            iv = int(str(v).strip())
+            if iv >= 0:
+                return iv
+        except Exception:
+            pass
+    return default
+
+
+# Reserve of MemAvailable (MiB) kept free during and after every model load.
+# install.sh --min-free-mb / --ram-reserve-mb -> NX_MIN_FREE_MB / NX_RAM_RESERVE_MB (nx-ai.env).
+RAM_RESERVE_MIB = max(256, _nx_env_int("NX_MIN_FREE_MB", "NX_RAM_RESERVE_MB", default=1024))
+RAM_RECLAIM_TRIGGER_MIB = RAM_RESERVE_MIB + 512
+RAM_RECLAIM_TARGET_MIB = RAM_RESERVE_MIB + 640
+# Below this floor the load is aborted at once (protects /sdcard FUSE and Android from reclaim storms).
+RAM_HARD_FLOOR_MIB = max(384, RAM_RESERVE_MIB // 2)
+# How long MemAvailable may stay under the reserve after mitigation before a load is aborted.
+RAM_RESERVE_GRACE_S = 3.0
+# Extra MiB kept above the reserve when capping the llama cgroup before a long-context load
+# (covers memory allocated outside the cgroup, e.g. HTP/dma-buf bookkeeping and page cache spikes).
+RESERVE_LOAD_MARGIN_MIB = _nx_env_int("NX_RESERVE_LOAD_MARGIN_MB", default=1536)
+RESERVE_LOAD_CAP_MIB = max(1024, _nx_env_int("NX_RESERVE_LOAD_CAP_MB", default=4096))
+# Prefer UFS swap over zram while a long-context model loads: pages swapped to zram stay in RAM
+# (compressed), pages swapped to the UFS swapfile leave RAM, which is what keeps MemAvailable up.
+PREFER_UFS_SWAP = str(os.environ.get("NX_PREFER_UFS_SWAP", "1")).strip().lower() not in ("0", "false", "no", "off")
+_UFS_PRIO_STATE = {"changed": False, "orig": None}
+
+
+def _swap_priorities():
+    out = {}
+    try:
+        with open("/proc/swaps") as f:
+            for line in f.read().splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 5:
+                    out[parts[0]] = (int(parts[3]) // 1024, int(parts[4]))
+    except Exception:
+        pass
+    return out
+
+
+def prefer_ufs_swap_for_load(mid):
+    """Make the UFS swapfile the highest-priority swap while loading, without dropping swap that holds data.
+    Only done when the swapfile holds little data (< 512 MiB), so the brief swapoff cannot flood RAM."""
+    if not PREFER_UFS_SWAP or _UFS_PRIO_STATE["changed"]:
+        return
+    prios = _swap_priorities()
+    ufs = prios.get("/data/local/swapfile")
+    zram = [v for k, v in prios.items() if "zram" in k]
+    if not ufs or not zram:
+        return
+    zmax = max(p for _, p in zram)
+    if ufs[1] > zmax:
+        return
+    if ufs[0] > 512:
+        log("UFS swap holds %d MiB; leaving swap priorities unchanged for %s" % (ufs[0], mid))
+        return
+    try:
+        subprocess.run(["swapoff", "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        newp = min(32767, zmax + 2)
+        r = subprocess.run(["swapon", "-p", str(newp), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        if r.returncode != 0:
+            subprocess.run(["swapon", "-p", str(ufs[1]), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            log("Could not raise UFS swap priority for %s; restored priority %d" % (mid, ufs[1]))
+            return
+        _UFS_PRIO_STATE.update({"changed": True, "orig": ufs[1]})
+        log("UFS swap priority %d -> %d (above zram %d) so load overflow leaves RAM for %s" % (ufs[1], newp, zmax, mid))
+    except Exception as e:
+        log("UFS swap priority change failed: %s" % e)
+
+
+def restore_ufs_swap_priority():
+    if not _UFS_PRIO_STATE["changed"]:
+        return
+    prios = _swap_priorities()
+    ufs = prios.get("/data/local/swapfile")
+    orig = _UFS_PRIO_STATE["orig"]
+    if ufs and ufs[0] <= 512 and orig is not None:
+        try:
+            subprocess.run(["swapoff", "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            subprocess.run(["swapon", "-p", str(orig), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            log("UFS swap priority restored to %d" % orig)
+        except Exception as e:
+            log("Could not restore UFS swap priority: %s" % e)
+    _UFS_PRIO_STATE.update({"changed": False, "orig": None})
+
+_NPU_K_CHOICES = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
+
+
+def _nx_npu_cache_type_k():
+    v = str(os.environ.get("NX_NPU_CACHE_TYPE_K", "f16") or "f16").strip().lower()
+    return v if v in _NPU_K_CHOICES else "f16"
+
+
+# Default K cache type for HTP0 (Hexagon NPU) models. f16 because a q8_0 K cache kept in CPU RAM
+# (--no-kv-offload) garbles NPU output at long context. install.sh --npu-cache-type-k -> NX_NPU_CACHE_TYPE_K.
+NPU_CACHE_TYPE_K = _nx_npu_cache_type_k()
 RAM_RECLAIM_CHUNK_BYTES = 256 * 1024 * 1024
 RAM_RECLAIM_COOLDOWN_S = 0.5
 RAM_CGROUP_MIN_HIGH_MIB = 512
@@ -3134,14 +3367,45 @@ def estimate_kv_cache_mib(info, cfg, type_k="f16", type_v="f16"):
 
 
 def _ensure_ufs_swap_active():
-    """Auto-activate /data/local/swapfile if it exists on disk but is not mounted (e.g. after reboot)."""
+    """Auto-activate /data/local/swapfile if it exists on disk but is not mounted (e.g. after reboot).
+
+    Also keep an already-active swapfile above zram's priority. Boot scripts or an earlier install
+    can leave it active below zram; pages swapped to zram stay in RAM (compressed), so long-context
+    loads then push MemAvailable under the reserve. Raising the priority needs swapoff, so it is
+    only done while the swapfile holds little data (< 512 MiB), e.g. right after boot.
+    """
+    path = os.environ.get("NX_UFS_SWAP_PATH", "/data/local/swapfile") or "/data/local/swapfile"
     try:
-        if not os.path.isfile("/data/local/swapfile"):
+        want = int(str(os.environ.get("NX_UFS_SWAP_PRIORITY", "32767")).strip())
+    except Exception:
+        want = 32767
+    try:
+        if not os.path.isfile(path):
             return
-        with open("/proc/swaps", "r") as f:
-            if "/data/local/swapfile" in f.read():
-                return
-        subprocess.run(["swapon", "-p", "32767", "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        prios = _swap_priorities()
+        if path not in prios:
+            subprocess.run(["swapon", "-p", str(want), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            return
+        if want <= 0 or not PREFER_UFS_SWAP:
+            return
+        zram = [p for k, (_, p) in prios.items() if "zram" in k]
+        if not zram:
+            return
+        used_mib, cur = prios[path]
+        zmax = max(zram)
+        target = min(32767, max(want, zmax + 1))
+        if cur > zmax:
+            return
+        if used_mib >= 512:
+            pass  # low priority but swap holds data: do not swapoff a swapfile in use
+            return
+        subprocess.run(["swapoff", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        r = subprocess.run(["swapon", "-p", str(target), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        if r.returncode != 0:
+            subprocess.run(["swapon", "-p", str(cur), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            log("Could not raise UFS swap priority; restored priority %d" % cur)
+            return
+        log("UFS swap priority %d -> %d (above zram %d) so storage swap fills before zram" % (cur, target, zmax))
     except Exception:
         pass
 
@@ -3295,6 +3559,42 @@ def _reclaim_to_swap(target_bytes=RAM_RECLAIM_CHUNK_BYTES, include_apps=False, i
                 pass
 
 
+def _reclaim_write(path, text):
+    try:
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            os.write(fd, text.encode())
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
+
+
+def _reserve_reclaim(deficit_mib, include_llm=True, aggressive=False):
+    """Push reclaimable memory out of RAM: app cgroup (anon -> zram/UFS swap, file cache),
+    root/system cgroups, and the llama-server cgroup. Returns nothing; caller re-reads MemAvailable."""
+    amount = int(max(256, deficit_mib)) * 1024 * 1024
+    # swappiness=200 lets the kernel swap anon pages rather than only dropping file cache.
+    _reclaim_write("/sys/fs/cgroup/apps/memory.reclaim", "%d swappiness=200" % amount) or \
+        _reclaim_write("/sys/fs/cgroup/apps/memory.reclaim", str(amount))
+    if aggressive:
+        _reclaim_write("/sys/fs/cgroup/memory.reclaim", str(amount))
+        _reclaim_write("/sys/fs/cgroup/system/memory.reclaim", str(amount // 2))
+    if include_llm:
+        _reclaim_write(os.path.join(LLM_CGROUP_DIR, "memory.reclaim"), "%d swappiness=200" % amount) or \
+            _reclaim_write(os.path.join(LLM_CGROUP_DIR, "memory.reclaim"), str(amount))
+
+
+def _sdcard_alive():
+    try:
+        os.stat(AI_DIR)
+        os.listdir(MODELS_DIR)
+        return True
+    except Exception:
+        return False
+
+
 def _enforce_ram_reserve_step(avail_mib, cur_high_mib):
     """Closed-loop controller: tighten cgroup memory.high and reclaim when MemAvailable < 1536 MiB."""
     deficit_mib = max(256, RAM_RECLAIM_TARGET_MIB - int(avail_mib))
@@ -3352,9 +3652,14 @@ def plan_swap_assisted_load(mid, info, cfg, avail_mib, swap_free_mib):
     kv_needs_cpu = (not cpu_only) and (total_mib + kv_f16_mib + 512.0 > safe_ram_mib)
     if kv_needs_cpu:
         plan["no_kv_offload"] = True
+        if device in ("HTP0", "HTP") and not user_ctk and NPU_CACHE_TYPE_K != "f16":
+            plan["cache_type_k"] = NPU_CACHE_TYPE_K
         if ctx_size >= LARGE_CTX_THRESHOLD:
             # Quantize KV to q8_0 (~half of f16) unless the user picked a cache type.
-            if not user_ctk:
+            # HTP0 (Hexagon NPU) is excluded: a q8_0 K cache kept in CPU RAM (--no-kv-offload)
+            # garbles NPU output at long context, so NPU models keep the f16 K cache by default.
+            # An explicit cache-type-k in models.ini still wins (see _build_cmd).
+            if not user_ctk and device not in ("HTP0", "HTP"):
                 plan["cache_type_k"] = "q8_0"
             # Quantized V cache requires Flash Attention, and HTP0 disables Flash Attention
             # ("Flash Attention over K/V rows not supported"), so keep V at f16 on HTP0 and only
@@ -3414,6 +3719,24 @@ def model_load_bytes(mid, info, cfg):
     except Exception:
         pass
     return total
+
+
+def kv_guard_mib(mid, info, cfg):
+    # KV cache MiB the model will allocate at its saved ctx-size, using the cache types the router will launch with.
+    try:
+        device = str(cfg.get("device", "HTP0")).upper()
+        ctx_size = _cfg_int(cfg, "ctx-size", 32768)
+        user_ctk = str(cfg.get("cache-type-k") or cfg.get("ctk") or "").strip()
+        user_ctv = str(cfg.get("cache-type-v") or cfg.get("ctv") or "").strip()
+        ctk = user_ctk or (NPU_CACHE_TYPE_K if device in ("HTP0", "HTP") else "f16")
+        ctv = user_ctv or "f16"
+        # Non-NPU devices still get the q8_0 default for large ctx with KV in CPU RAM.
+        if ctx_size >= LARGE_CTX_THRESHOLD and device not in ("HTP0", "HTP", "CPU", "NONE"):
+            ctk = user_ctk or "q8_0"
+            ctv = user_ctv or "q8_0"
+        return max(0.0, estimate_kv_cache_mib(info, cfg, ctk, ctv))
+    except Exception:
+        return 0.0
 
 
 def ram_guard_precheck(mid, needed_bytes, available_mib, reserve_mib=None, storage_swap_free_mib=None):
@@ -3639,7 +3962,12 @@ KNOWN_MODELS = set(scan_models().keys())
 KNOWN_LOCK = threading.Lock()
 
 
-def kv_estimate(cfg):
+def kv_estimate(cfg, info=None):
+    if info is not None:
+        try:
+            return int(kv_guard_mib(None, info, cfg) * 1024 * 1024)
+        except Exception:
+            pass
     try:
         ctx = int(cfg.get("ctx-size", 32768))
     except Exception:
@@ -3669,7 +3997,7 @@ def models_detail():
             "downloading": False,
             "vision": bool(find_mmproj_for(mid, cfg)),
             "mmproj": os.path.basename(find_mmproj_for(mid, cfg)) if find_mmproj_for(mid, cfg) else None,
-            "ram_estimate": info["size"] + kv_estimate(cfg),
+            "ram_estimate": info["size"] + kv_estimate(cfg, info),
             "status": MANAGER.status_of(mid),
         })
     out.extend(scan_image_models())
@@ -5419,6 +5747,7 @@ def main():
                 raise
             time.sleep(0.5)
     log(f"Listening on http://{LISTEN_HOST}:{LISTEN_PORT} (models dir: {MODELS_DIR}, ui: {UI_DIR}) v{VERSION}")
+    log(f"RAM reserve: keep MemAvailable >= {RAM_RESERVE_MIB} MiB (hard floor {RAM_HARD_FLOOR_MIB} MiB); NPU K cache type default: {NPU_CACHE_TYPE_K}")
     try:
         srv.serve_forever()
     finally:
