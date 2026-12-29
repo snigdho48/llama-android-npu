@@ -58,6 +58,11 @@ try:
 except Exception as _nx_dl_err:
     NX_DL = None
 
+try:
+    import nx_chatfix as NX_CHATFIX
+except Exception as _nx_chatfix_err:
+    NX_CHATFIX = None
+
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -5091,25 +5096,77 @@ class RouterHandler(BaseHTTPRequestHandler):
                 nx_text_job = NX_JOBS.create("text", nx_chat_id, nx_assistant_id, mid, None)
                 NX_JOBS.update(nx_text_job, status="running", started_at=time.time())
             try:
-                conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=900)
-                if _crec is not None and not NX_CANCEL.bind_conn(_crec, conn):
-                    conn.close()
-                    raise _NXCancelled()
-                fwd_headers = {
-                    "Content-Type": self.headers.get("Content-Type", "application/json"),
-                    "Content-Length": str(len(fwd_body)),
-                }
-                conn.request("POST", self.path, body=fwd_body, headers=fwd_headers)
-                if _crec is not None:
-                    # socket exists now; if a cancel landed before connect, abort immediately
-                    if not NX_CANCEL.bind_conn(_crec, conn):
-                        NX_CANCEL.abort_conn(conn)
+                _cf_modes = ["passthrough"]
+                _cf_base = None
+                if NX_CHATFIX is not None and NX_CHATFIX.applicable(path, req):
+                    try:
+                        _cf_base = json.loads(fwd_body.decode("utf-8") or "{}")
+                        if not isinstance(_cf_base, dict):
+                            _cf_base = None
+                    except Exception:
+                        _cf_base = None
+                    if _cf_base is not None:
+                        _cf_modes = NX_CHATFIX.plan(mid)
+                _cf_vision = False
+                if len(_cf_modes) > 1 or _cf_modes[0] != "passthrough":
+                    try:
+                        _cf_cfg, _ = effective_config(mid)
+                        _cf_vision = bool(find_mmproj_for(mid, _cf_cfg))
+                    except Exception:
+                        _cf_vision = False
+                prefetched_body = None
+                _cf_attempt = 0
+                while True:
+                    prefetched_body = None
+                    _cf_mode = _cf_modes[_cf_attempt]
+                    _cf_stats = None
+                    send_body = fwd_body
+                    if _cf_mode != "passthrough" and _cf_base is not None:
+                        try:
+                            _cf_req, _cf_stats = NX_CHATFIX.normalize(_cf_base, _cf_mode, vision=_cf_vision)
+                            send_body = json.dumps(_cf_req, ensure_ascii=False).encode("utf-8")
+                        except Exception as _cf_err:
+                            log("chatfix normalize failed (%s): %s" % (_cf_mode, _cf_err))
+                            send_body = fwd_body
+                    conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=900)
+                    if _crec is not None and not NX_CANCEL.bind_conn(_crec, conn):
+                        conn.close()
                         raise _NXCancelled()
-                resp = conn.getresponse()
-                if _crec is not None:
-                    # make sure the live socket is the one a cancel will shut down
-                    NX_CANCEL.bind_conn(_crec, conn)
-                resp_status = resp.status
+                    fwd_headers = {
+                        "Content-Type": self.headers.get("Content-Type", "application/json"),
+                        "Content-Length": str(len(send_body)),
+                    }
+                    conn.request("POST", self.path, body=send_body, headers=fwd_headers)
+                    if _crec is not None:
+                        # socket exists now; if a cancel landed before connect, abort immediately
+                        if not NX_CANCEL.bind_conn(_crec, conn):
+                            NX_CANCEL.abort_conn(conn)
+                            raise _NXCancelled()
+                    resp = conn.getresponse()
+                    if _crec is not None:
+                        # make sure the live socket is the one a cancel will shut down
+                        NX_CANCEL.bind_conn(_crec, conn)
+                    resp_status = resp.status
+                    if _cf_base is not None and resp_status == 400:
+                        _cf_err_body = resp.read()
+                        prefetched_body = _cf_err_body
+                        if (_cf_attempt + 1 < len(_cf_modes)
+                                and NX_CHATFIX.is_template_error(resp_status, _cf_err_body)
+                                and not (_crec is not None and NX_CANCEL.is_cancelled(_crec))):
+                            log("chatfix model=%s mode=%s rejected by chat template (HTTP 400); retrying with %s"
+                                % (mid, _cf_mode, _cf_modes[_cf_attempt + 1]))
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            _cf_attempt += 1
+                            continue
+                    if _cf_base is not None:
+                        if resp_status < 400:
+                            NX_CHATFIX.set_mode(mid, _cf_mode)
+                        if _cf_mode != "passthrough":
+                            log(NX_CHATFIX.summary(mid, _cf_mode, _cf_stats, _cf_attempt + 1, resp_status))
+                    break
 
                 is_stream = "text/event-stream" in (resp.getheader("Content-Type") or "")
                 client_gone = False
@@ -5215,7 +5272,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                             pass
                     self.close_connection = True
                 else:
-                    data = resp.read()
+                    data = prefetched_body if prefetched_body is not None else resp.read()
                     if nx_text_job:
                         try:
                             obj_full = json.loads(data.decode("utf-8", errors="ignore"))
