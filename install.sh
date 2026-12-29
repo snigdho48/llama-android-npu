@@ -295,6 +295,7 @@ else
 
   if [ "$ON_DEVICE" -eq 1 ]; then
     cp "$REPO_DIR"/router/*.py "$INSTALL_DIR/"
+    [ -f "$REPO_DIR/router/nx_fastclear.c" ] && cp "$REPO_DIR/router/nx_fastclear.c" "$INSTALL_DIR/" || true
     cp "$REPO_DIR/scripts/start-ai.sh" "$REPO_DIR/scripts/stop-ai.sh" "$INSTALL_DIR/"
   else
     "${ADB[@]}" shell "rm -rf '$STAGE' && mkdir -p '$STAGE'"
@@ -302,7 +303,7 @@ else
     "${ADB[@]}" push "$REPO_DIR/scripts/." "$STAGE/scripts/" >/dev/null
     "${ADB[@]}" push "$REPO_DIR/manifests/." "$STAGE/manifests/" >/dev/null
     if [ -d "$UI_OUT" ]; then "${ADB[@]}" push "$UI_OUT/." "$STAGE/ui/" >/dev/null; fi
-    dev_sh "cp '$STAGE'/router/*.py '$INSTALL_DIR/' && cp '$STAGE/scripts/start-ai.sh' '$STAGE/scripts/stop-ai.sh' '$INSTALL_DIR/'"
+    dev_sh "cp '$STAGE'/router/*.py '$INSTALL_DIR/' && ([ -f '$STAGE/router/nx_fastclear.c' ] && cp '$STAGE/router/nx_fastclear.c' '$INSTALL_DIR/' || true) && cp '$STAGE/scripts/start-ai.sh' '$STAGE/scripts/stop-ai.sh' '$INSTALL_DIR/'"
   fi
   dev_sh "chmod 755 '$INSTALL_DIR/start-ai.sh' '$INSTALL_DIR/stop-ai.sh' 2>/dev/null || true"
 
@@ -375,6 +376,9 @@ check_bin() {
   else warn "$label not found at $path (see docs/INSTALL.md)"; fi
 }
 check_bin "llama-server" "$LLAMA_DIR/bin/llama-server"
+if [ "$DRY_RUN" -eq 0 ]; then
+  dev_sh "if [ -f '$INSTALL_DIR/nx_fastclear.c' ] && [ -d '$LLAMA_DIR/lib' ]; then CC=\$(command -v clang || command -v gcc || ([ -x /data/data/com.termux/files/usr/bin/clang ] && echo /data/data/com.termux/files/usr/bin/clang) || true); if [ -n "\$CC" ]; then "\$CC" -shared -fPIC -O2 -o '$LLAMA_DIR/lib/libnx_fastclear.so' '$INSTALL_DIR/nx_fastclear.c' -ldl 2>/dev/null || true; fi; fi"
+fi
 check_bin "sd-cli (Vulkan/CPU)" "$SD_DIR/sd-cli"
 check_bin "sd-cli (Hexagon NPU)" "$SD_NPU_DIR/sd-cli"
 

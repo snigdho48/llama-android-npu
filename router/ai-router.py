@@ -93,6 +93,8 @@ LLAMA_HOME = os.environ.get("NX_LLAMA_HOME", "/data/local/tmp/llama/llama-b13574
 LLAMA_SERVER = f"{LLAMA_HOME}/bin/llama-server"
 LLAMA_LIB = f"{LLAMA_HOME}/lib"
 AI_DIR = os.environ.get("NX_AI_DIR", "/sdcard/Download/ai")
+FASTCLEAR_SRC = f"{AI_DIR}/nx_fastclear.c"
+FASTCLEAR_SO = f"{LLAMA_LIB}/libnx_fastclear.so"
 UI_DIR = os.environ.get("NX_UI_DIR", f"{AI_DIR}/ui")
 MODELS_DIR = f"{AI_DIR}/models"
 IMAGE_MODELS_DIR = f"{AI_DIR}/image-models"
@@ -2581,6 +2583,7 @@ class ModelManager:
         self._cgroup_high_mib = None
         try:
             restore_ufs_swap_priority()
+            restore_swap_page_cluster()
         except Exception:
             pass
         if self.backend_log:
@@ -2656,6 +2659,22 @@ class ModelManager:
             cmd += ["-ctk", str(ctk)]
         if ctv:
             cmd += ["-ctv", str(ctv)]
+        user_ot = str(cfg.get("override-tensor") or cfg.get("ot") or "").strip()
+        ot_rules = []
+        if user_ot:
+            for part in re.split(r"[,\s]+", user_ot):
+                part = part.strip()
+                if part:
+                    ot_rules.append(part)
+        # Fused QKV models (e.g. spark2_5) corrupt KV values when attn_qkv.weight runs on HTP0
+        # while the KV cache is in CPU RAM (--no-kv-offload). Keep attn_qkv.weight on CPU so
+        # FFN/output/gate stay on HTP0 and output remains coherent at 200K+ context.
+        if swap_plan and swap_plan.get("no_kv_offload") and device.upper() in ("HTP0", "HTP"):
+            _meta = _gguf_attention_meta(info["path"])
+            if _meta.get("has_fused_qkv") and not any("attn_qkv" in r or "attn" in r for r in ot_rules):
+                ot_rules.append(r".*attn_qkv\.weight=CPU")
+        for rule in ot_rules:
+            cmd += ["-ot", rule]
         if swap_plan and swap_plan.get("no_kv_offload") and "--no-warmup" not in cmd:
             cmd.append("--no-warmup")
         return cmd
@@ -2760,6 +2779,13 @@ class ModelManager:
             env = os.environ.copy()
             env["LD_LIBRARY_PATH"] = LLAMA_LIB
             env["TMPDIR"] = "/data/local/tmp/llama/tmp"
+            if _swap_plan.get("no_kv_offload"):
+                _fc_so = _ensure_fastclear_lib()
+                if _fc_so:
+                    prev_preload = env.get("LD_PRELOAD", "").strip()
+                    env["LD_PRELOAD"] = f"{_fc_so}:{prev_preload}" if prev_preload else _fc_so
+                    log("Lazy KV clear enabled (LD_PRELOAD=%s)" % _fc_so)
+                set_swap_page_cluster_for_load(mid)
             self.backend_log = open(WORKER_LOG, "a", encoding="utf-8")
             self.backend_log.write(f"\n=== [{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting {mid} ===\n")
             self.backend_log.write("CMD: " + " ".join(cmd) + "\n")
@@ -2770,15 +2796,25 @@ class ModelManager:
             # kernel pushes its swappable pages to zram/UFS swap while the KV cache is allocated,
             # instead of letting MemAvailable crash before the reactive guard catches up.
             if _swap_plan.get("no_kv_offload") and _avail is not None:
-                # Measured on Spark-X2.5 Q8_0 at 200K: a cap near MemAvailable - reserve still let the
-                # 7 GiB CPU KV allocation drive MemAvailable to ~500 MiB, while a 4096 MiB cap kept it
-                # above the reserve by pushing KV pages to swap as they were allocated.
-                _cap = max(RAM_CGROUP_MIN_HIGH_MIB * 4, min(RESERVE_LOAD_CAP_MIB, int(_avail - RAM_RESERVE_MIB - RESERVE_LOAD_MARGIN_MIB)))
-                if _cg_high_mib is None or _cap < _cg_high_mib:
-                    _cg_high_mib = _cap
-                    _swap_plan["cgroup_high_mib"] = _cap
-                    log("Reserve cap for %s: llama cgroup memory.high=%d MiB (MemAvailable=%d MiB, reserve=%d MiB, margin=%d MiB)" % (
-                        mid, _cap, _avail, RAM_RESERVE_MIB, RESERVE_LOAD_MARGIN_MIB))
+                # Dynamically size the llama-server cgroup cap from MemAvailable minus unswappable
+                # HTP0 DMA-buf weights/compute overhead minus the RAM reserve and a 512 MiB margin.
+                _dev_u = str(cfg.get("device", "HTP0")).upper()
+                _gguf_mib = int(info.get("size") or 0) / (1024.0 * 1024.0)
+                if _dev_u in ("CPU", "NONE"):
+                    _est_htp = 0.0
+                elif _swap_plan.get("hybrid") and _swap_plan.get("est_htp_mib"):
+                    _est_htp = float(_swap_plan["est_htp_mib"])
+                else:
+                    _est_htp = _gguf_mib * 1.12
+                _dyn_cap = int(_avail - _est_htp - RAM_RESERVE_MIB - 512)
+                _dyn_cap = max(RAM_CGROUP_MIN_HIGH_MIB * 4, min(int(_avail - RAM_RESERVE_MIB - 512), _dyn_cap))
+                if RESERVE_LOAD_CAP_ENV_SET:
+                    _dyn_cap = min(RESERVE_LOAD_CAP_MIB, _dyn_cap)
+                if _cg_high_mib is None or _dyn_cap < _cg_high_mib:
+                    _cg_high_mib = _dyn_cap
+                    _swap_plan["cgroup_high_mib"] = _dyn_cap
+                    log("Reserve cap for %s: llama cgroup memory.high=%d MiB (MemAvailable=%d MiB, est_htp=%d MiB, reserve=%d MiB)" % (
+                        mid, _dyn_cap, _avail, int(_est_htp), RAM_RESERVE_MIB))
             _prepare_llm_cgroup(_cg_high_mib)
             self._cgroup_high_mib = _cg_high_mib
             self._swap_plan = _swap_plan
@@ -3090,7 +3126,69 @@ RAM_RESERVE_GRACE_S = 3.0
 # Extra MiB kept above the reserve when capping the llama cgroup before a long-context load
 # (covers memory allocated outside the cgroup, e.g. HTP/dma-buf bookkeeping and page cache spikes).
 RESERVE_LOAD_MARGIN_MIB = _nx_env_int("NX_RESERVE_LOAD_MARGIN_MB", default=1536)
+RESERVE_LOAD_CAP_ENV_SET = bool(str(os.environ.get("NX_RESERVE_LOAD_CAP_MB", "")).strip())
 RESERVE_LOAD_CAP_MIB = max(1024, _nx_env_int("NX_RESERVE_LOAD_CAP_MB", default=4096))
+_PAGE_CLUSTER_STATE = {"changed": False, "orig": None}
+
+
+def set_swap_page_cluster_for_load(mid, target=3):
+    """Enable modest swap readahead (32 KiB) while a long-context --no-kv-offload model uses UFS swap."""
+    if not PREFER_UFS_SWAP or _PAGE_CLUSTER_STATE["changed"]:
+        return
+    p = "/proc/sys/vm/page-cluster"
+    try:
+        orig = int(open(p).read().strip())
+        if orig >= target:
+            return
+        with open(p, "w") as f:
+            f.write(f"{int(target)}\n")
+        _PAGE_CLUSTER_STATE.update({"changed": True, "orig": orig})
+    except Exception:
+        pass
+
+
+def restore_swap_page_cluster():
+    if not _PAGE_CLUSTER_STATE["changed"]:
+        return
+    orig = _PAGE_CLUSTER_STATE["orig"]
+    try:
+        if orig is not None:
+            with open("/proc/sys/vm/page-cluster", "w") as f:
+                f.write(f"{int(orig)}\n")
+    except Exception:
+        pass
+    _PAGE_CLUSTER_STATE.update({"changed": False, "orig": None})
+
+
+def _ensure_fastclear_lib():
+    """Return path to libnx_fastclear.so, compiling it from nx_fastclear.c if needed."""
+    try:
+        so_ok = os.path.isfile(FASTCLEAR_SO) and os.path.getsize(FASTCLEAR_SO) > 0
+        src_ok = os.path.isfile(FASTCLEAR_SRC)
+        if so_ok and (not src_ok or os.path.getmtime(FASTCLEAR_SO) >= os.path.getmtime(FASTCLEAR_SRC)):
+            return FASTCLEAR_SO
+        if not src_ok:
+            return FASTCLEAR_SO if so_ok else None
+        cc = None
+        for cand in ("/data/data/com.termux/files/usr/bin/clang", "/data/data/com.termux/files/usr/bin/gcc", "clang", "gcc"):
+            if os.path.isfile(cand) or shutil.which(cand):
+                cc = cand
+                break
+        if not cc:
+            return FASTCLEAR_SO if so_ok else None
+        os.makedirs(os.path.dirname(FASTCLEAR_SO), exist_ok=True)
+        tmp_so = FASTCLEAR_SO + ".tmp"
+        c_env = os.environ.copy()
+        c_env["PATH"] = "/data/data/com.termux/files/usr/bin:" + c_env.get("PATH", "")
+        c_env["LD_LIBRARY_PATH"] = "/data/data/com.termux/files/usr/lib:" + c_env.get("LD_LIBRARY_PATH", "")
+        r = subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", tmp_so, FASTCLEAR_SRC, "-ldl"],
+                           env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        if r.returncode == 0 and os.path.isfile(tmp_so):
+            os.replace(tmp_so, FASTCLEAR_SO)
+            return FASTCLEAR_SO
+    except Exception as e:
+        log("nx_fastclear build skipped: %s" % e)
+    return FASTCLEAR_SO if os.path.isfile(FASTCLEAR_SO) else None
 # Prefer UFS swap over zram while a long-context model loads: pages swapped to zram stay in RAM
 # (compressed), pages swapped to the UFS swapfile leave RAM, which is what keeps MemAvailable up.
 PREFER_UFS_SWAP = str(os.environ.get("NX_PREFER_UFS_SWAP", "1")).strip().lower() not in ("0", "false", "no", "off")
@@ -3293,6 +3391,8 @@ def _gguf_attention_meta(path):
                     out[k.split(".", 1)[1] if "." in k and k != "general.architecture" else k] = v
                 else:
                     read_val(t)
+            # spark2_5 uses fused attn_qkv.weight which corrupts KV when on HTP0 with --no-kv-offload
+            out["has_fused_qkv"] = (out.get("general.architecture") == "spark2_5")
         _GGUF_ATTN_CACHE[key] = out
         return out
     except Exception:

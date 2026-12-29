@@ -51,10 +51,13 @@ Same device, llama.cpp b13574, Hexagon NPU (HTP0), f16 K cache, KV cache in CPU 
 
 | Model | Quantization | Context | Load time | Min MemAvailable (MiB) | Generation (tok/s) | Output |
 |---|---|---|---|---|---|---|
-| Mistral-Nemo 12B Thinking Heretic | i1-Q4_0 | 100000 | 472.6 s | 1108 | 7.9 (completion), 8.7 (chat) | Coherent ("Paris") |
-| DeepSeek V4 Pro Qwen3.5 9B Heretic | i1-Q4_0 | 100000 | 14.8 s | 1514 | 9.8 (completion), 8.9 (chat) | Coherent ("Paris") |
+| Mistral-Nemo 12B Thinking Heretic | i1-Q4_0 | 100000 | 10.2 s (was 472.6 s) | 4062 (was 1108) | 8.8 (completion), 8.8 (chat) | Coherent ("Paris") |
+| Spark-X2.5-4B Heretic (`-ot '.*attn_qkv\.weight=CPU'`) | Q8_0 | 200000 | 6.7 s (was 199.3 s) | 5694 (was 1528) | 11.6 (completion), 12.6 (chat) | Coherent ("Paris") |
+| DeepSeek V4 Pro Qwen3.5 9B Heretic | i1-Q4_0 | 100000 | 8.3 s (was 14.8 s) | 4173 (was 1514) | 10.1 (completion), 9.3 (chat) | Coherent ("Paris") |
 | Qwen3.5 4B Heretic | i1-Q4_0 | 100000 | 7.1 s | 3222 | 13.6 (completion), 14.0 (chat) | Coherent ("Paris") |
 | Gemma 4 E2B Heretic | i1-Q4_0 | 100000 | 6.9 s | 5850 | 37.9 (completion), 37.6 (chat) | Coherent ("Paris") |
-| Spark-X2.5-4B Heretic | Q8_0 | 200000 | 199.3 s | 1528 | 10.1 (completion), 10.6 (chat) | **Garbled** |
 
-All four 100K models stayed above the 1024 MB reserve and phone storage stayed available. Spark-X2.5-4B Q8_0 also stayed above the reserve at 200K, but its output was garbled with the f16 K cache. It answered correctly at 8K context on HTP0 with the KV cache on the NPU, and on the CPU at 8K, but it was garbled at 8K on HTP0 with `--no-kv-offload`. The model itself works; Spark-X2.5 fails on the Hexagon backend when its KV cache is kept in CPU RAM. A CPU-only run at 200K was stopped because prompt processing from swap was too slow to finish (about 0.04 tok/s). See [COMPATIBILITY.md](COMPATIBILITY.md#long-context-on-the-hexagon-npu).
+All five long-context models stayed well above the 1024 MiB reserve with phone storage available throughout. Two root causes were fixed after the initial Dec 29 measurements:
+
+1. **Lazy KV clear (`libnx_fastclear.so`) + dynamic cgroup cap:** `llama-server` previously zeroed the full CPU KV cache twice at load time, pushing ~15 GiB to UFS swap on Mistral-Nemo 12B (472.6 s) and ~6 GiB on Spark-X2.5-4B (199.3 s). Using `madvise(MADV_DONTNEED)` on large private anonymous CPU buffer clears cut Mistral 100K load time to **10.2 s** (min MemAvailable 4062 MiB), Spark 200K to **6.7 s** (min MemAvailable 5694 MiB), and DeepSeek 9B 100K to **8.3 s** (min MemAvailable 4173 MiB).
+2. **Spark-X2.5-4B fused `attn_qkv.weight` override:** Moving only `.*attn_qkv\.weight=CPU` via `--override-tensor` while keeping FFN/output/gate on HTP0 fixed the garbled output at full 200K context. See [COMPATIBILITY.md](COMPATIBILITY.md#long-context-on-the-hexagon-npu).
