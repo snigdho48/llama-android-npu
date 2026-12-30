@@ -59,21 +59,53 @@ fi
 
 # Auto-activate the UFS swapfile if present and not mounted (root only)
 if [ "$IS_ROOT" -eq 1 ]; then
-  SWAPFILE="${NX_UFS_SWAP_PATH:-/data/local/swapfile}"
-  if [ -f "$SWAPFILE" ] && ! grep -q "$SWAPFILE" /proc/swaps 2>/dev/null; then
-    swapon -p "${NX_UFS_SWAP_PRIORITY:-32767}" "$SWAPFILE" 2>/dev/null || swapon "$SWAPFILE" 2>/dev/null || true
-  fi
-  # If the swapfile is active below zram's priority and holds little data (< 512 MB), raise it
-  # above zram so storage swap fills first and swapped pages leave RAM.
-  SWAPPRIO="${NX_UFS_SWAP_PRIORITY:-32767}"
-  if [ -f "$SWAPFILE" ] && [ "$SWAPPRIO" -gt 0 ] 2>/dev/null; then
-    CUR=$(awk -v p="$SWAPFILE" '$1==p {print $5}' /proc/swaps 2>/dev/null)
-    USED=$(awk -v p="$SWAPFILE" '$1==p {print int($4/1024)}' /proc/swaps 2>/dev/null)
-    ZMAX=$(awk 'NR>1 && $1 ~ /zram/ {if ($5>m) m=$5} END {print m+0}' /proc/swaps 2>/dev/null)
-    if [ -n "$CUR" ] && [ "$CUR" -le "$ZMAX" ] && [ -n "$USED" ] && [ "$USED" -lt 512 ]; then
-      swapoff "$SWAPFILE" 2>/dev/null && { swapon -p "$SWAPPRIO" "$SWAPFILE" 2>/dev/null || swapon -p "$CUR" "$SWAPFILE" 2>/dev/null || true; }
+  SWAPFILE=$NX_UFS_SWAP_PATH
+  [ -n "$SWAPFILE" ] || SWAPFILE=/data/local/swapfile
+  SWAP_SETTING=$NX_UFS_SWAP_PRIORITY
+  SWAP_RESERVE=$NX_MIN_FREE_MB
+  [ -n "$SWAP_RESERVE" ] || SWAP_RESERVE=$NX_RAM_RESERVE_MB
+  # Swap policy: match-zram/balanced (default), ufs-first, zram-first, or a numeric priority.
+  if [ -f "$SWAPFILE" ]; then
+    [ -n "$SWAP_SETTING" ] || SWAP_SETTING=match-zram
+    SWAP_SETTING=$(printf '%s' "$SWAP_SETTING" | tr 'A-Z' 'a-z')
+    PRIORITY=$(awk -v s="$SWAP_SETTING" '
+      NR > 1 && $1 ~ /zram/ { if (!found || $5+0 > z) { z=$5+0; found=1 } }
+      END {
+        if (!found) z=32758
+        if (s == "ufs-first") { p=z+2; if (p > 32767) p=32767 }
+        else if (s == "zram-first") p=z-1
+        else if (s ~ /^-?[0-9]+$/ && s+0 >= -32768 && s+0 <= 32767) p=s+0
+        else p=z
+        printf "%.0f\n", p
+      }' /proc/swaps 2>/dev/null)
+    [ -n "$PRIORITY" ] || PRIORITY=32758
+
+    if ! awk -v p="$SWAPFILE" 'NR>1 && $1==p {found=1} END {exit !found}' /proc/swaps 2>/dev/null; then
+      swapon -p "$PRIORITY" "$SWAPFILE" 2>/dev/null || swapon "$SWAPFILE" 2>/dev/null || true
+    else
+      CUR=$(awk -v p="$SWAPFILE" '$1==p {print $5}' /proc/swaps 2>/dev/null)
+      if [ -n "$CUR" ] && [ "$CUR" != "$PRIORITY" ]; then
+        # Only swapoff when the swapfile holds < 512 MB and moving that data back leaves
+        # MemAvailable comfortably above the RAM reserve (at least 1024 MB).
+        SAFE=$( { cat /proc/swaps; echo '===MEMINFO==='; cat /proc/meminfo; } | awk -v p="$SWAPFILE" -v s="$SWAP_SETTING" -v reserve="$SWAP_RESERVE" '
+          $0 == "===MEMINFO===" {section=1; next}
+          section == 0 && $1 == p {used=$4; found=1}
+          section == 0 && index($1, "zram") {zram=1}
+          section == 1 && $1 == "MemAvailable:" {avail=$2; mem=1}
+          END {
+            numeric=(s ~ /^-?[0-9]+$/ && s+0 >= -32768 && s+0 <= 32767)
+            allowed=numeric ? (s+0 > 0) : zram
+            if (reserve !~ /^[0-9]+$/ || reserve+0 < 1024) reserve=1024
+            if (allowed && found && mem && used < 524288 && avail-used >= (reserve+256)*1024) print 1
+            else print 0
+          }' 2>/dev/null)
+        if [ "$SAFE" = 1 ]; then
+          swapoff "$SWAPFILE" 2>/dev/null && { swapon -p "$PRIORITY" "$SWAPFILE" 2>/dev/null || swapon -p "$CUR" "$SWAPFILE" 2>/dev/null || true; }
+        fi
+      fi
     fi
   fi
+
   mkdir -p /data/local/tmp/llama/tmp 2>/dev/null || true
 fi
 

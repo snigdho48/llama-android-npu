@@ -61,6 +61,7 @@ On the phone everything lives flat in `/sdcard/Download/ai/`:
 | `NX_SD_NPU_BIN` | `/data/local/tmp/sd-npu/sd-cli` | Hexagon NPU `sd-cli` |
 | `NX_SD_NPU_DIR` | directory of `NX_SD_NPU_BIN` | Library path for the NPU `sd-cli` |
 | `NX_RAM_RESERVE_MB` | `1024` | RAM kept free by the RAM guard |
+| `NX_UFS_SWAP_PRIORITY` | `match-zram` | Swap policy: `match-zram` / `balanced`, `ufs-first`, `zram-first`, or a fixed numeric priority |
 | `NX_MAX_CONCURRENT_DOWNLOADS` | `2` | Default download concurrency when no saved state exists |
 
 ### Changing the router

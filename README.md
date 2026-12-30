@@ -63,7 +63,7 @@ Runtime tuning written to `nx-ai.env`:
 
 - `--ram-reserve-mb 1024` (alias `--min-free-mb`): main RAM (MemAvailable) the router keeps free during and after model loads. Default 1024 MB. If free RAM cannot be kept above the reserve, the load is stopped with a message instead of letting the phone run out of memory; context sizes are not lowered.
 - `--npu-cache-type-k f16`: K cache type for Hexagon NPU models. Default `f16`; `q8_0` and `q4_0` are allowed. Keep `f16`, because a `q8_0` K cache garbles long-context output on the Hexagon NPU. This is separate from the model's weight quantization.
-- `--ufs-swap-priority 32767`: the UFS swapfile is kept above zram so storage swap fills first. The boot script, `start-ai.sh` and the router restore this priority when it is safe to do so.
+- `--ufs-swap-priority match-zram` (alias `balanced`): default. The UFS swapfile uses the same priority as zram, read at runtime, so the kernel spreads swapped pages across both. Alternatives: `ufs-first` gives more RAM headroom because storage swap leaves RAM, but is slower; `zram-first` is faster because zram keeps compressed pages in RAM. See [the swap policy](docs/INSTALL.md#ufs-swap).
 
 ## Measured Performance (tok/s)
 

@@ -64,7 +64,7 @@ The installer never stops or restarts a running router unless you pass `--restar
 | `--root` / `--no-root` | — | Shortcuts for `--mode root` / `--mode non-root` |
 | `--ufs-swap <GB>` | unchanged | Create the UFS swapfile, e.g. `16` or `8`. `0` skips. Root only |
 | `--ufs-swap-path <path>` | `/data/local/swapfile` | Swapfile path. Must be a file, never a raw block device or LUN |
-| `--ufs-swap-priority <int>` | `32767` | `swapon` priority, above zram so the UFS swapfile fills before compressed RAM swap |
+| `--ufs-swap-priority <mode|int>` | `match-zram` | Swap policy: `match-zram` / `balanced` (use UFS and zram together), `ufs-first`, `zram-first`, or a fixed numeric `swapon` priority |
 | `--zram <GB>` | unchanged | Resize zram, e.g. `12`. Root only |
 | `--zram-algo <lz4\|zstd\|lzo-rle>` | unchanged | zram compression algorithm (used together with `--zram`) |
 | `--ram-reserve-mb <MB>` (alias `--min-free-mb`) | `1024` | Main RAM (MemAvailable, MB) the RAM guard keeps free during and after model loads |
@@ -89,6 +89,10 @@ The installer never stops or restarts a running router unless you pass `--restar
 # Rooted: full memory setup and autostart
 bash install.sh --mode root --ufs-swap 16 --zram 12 --zram-algo lz4 --autostart --yes
 
+# Rooted: choose another swap policy (balanced is the default)
+bash install.sh --root --ufs-swap-priority ufs-first --autostart --yes
+bash install.sh --root --ufs-swap-priority zram-first --autostart --yes
+
 # Rooted: 8 GB UFS swap only, custom priority
 bash install.sh --root --ufs-swap 8 --ufs-swap-priority -2 --yes
 
@@ -104,14 +108,24 @@ bash install.sh --mode root --ufs-swap 16 --dry-run
 
 ## UFS swap
 
-UFS swap is a swapfile on internal storage. NX-AI uses it as overflow for zram so large models and long-context KV caches can spill out of RAM instead of being killed.
+UFS swap is a swapfile on internal storage. NX-AI uses it together with zram so large models and long-context KV caches can spill out of RAM instead of being killed.
 
 - Created only when `--ufs-swap <GB>` is given and root is available.
 - The installer checks free space on the swapfile's filesystem and requires the requested size plus a 2 GB margin.
 - If the swapfile is already active at the requested size or larger, it is left unchanged. If it is active at a different size, the installer refuses to resize it; run `swapoff` on it yourself first.
 - The swapfile path must be a regular file such as `/data/local/swapfile`. Never point it at a raw UFS LUN (for example LUN 5).
-- Priority defaults to `32767`, above zram (zram typically uses 32758), so the UFS swapfile fills before zram. Pages swapped to zram stay in RAM (compressed), while pages swapped to the UFS swapfile leave RAM; with zram first, long-context loads pushed free RAM under the 1 GB reserve.
-- If the swapfile is already active at a priority that is not above zram, the boot script, `start-ai.sh` and the router raise it, but only while it holds less than 512 MB (for example right after boot), because changing the priority requires turning the swapfile off and on again.
+- The installer writes the policy as `NX_UFS_SWAP_PRIORITY` in `nx-ai.env`. By default it is balanced: `match-zram` (or `balanced`). The boot script, `start-ai.sh` and the router read zram's current priority from `/proc/swaps` and give the UFS swapfile the same priority, so the kernel spreads newly swapped pages across both. If zram is not active when the swapfile is first enabled, the fallback is 32758. Model loads keep the same policy.
+
+| Value | Behavior and trade-off |
+|---|---|
+| `match-zram` / `balanced` | **Default.** Equal priorities; UFS and zram are used together, balancing speed and RAM usage. |
+| `ufs-first` | UFS gets a higher priority than zram. Pages written to storage leave RAM, giving more RAM headroom, but storage swap is slower. |
+| `zram-first` | zram gets a higher priority than UFS. Faster, but compressed pages remain in RAM, leaving less free RAM. |
+| Positive integer | Fixed `swapon` priority, up to 32767. |
+| Zero or negative integer | Used when first enabling the swapfile; an already active swapfile keeps its priority. |
+
+- Changing the priority of an active swapfile requires turning it off and on again. The boot script, `start-ai.sh` and the router do this only if the swapfile holds less than 512 MB and MemAvailable can absorb that data while remaining comfortably above the RAM reserve (at least 1024 MB, plus 256 MB). Otherwise the change waits until it is safe. Pages already in swap stay where they are until reclaimed.
+- The RAM reserve guard applies in every mode. Older installations may have a fixed `NX_UFS_SWAP_PRIORITY=32767` in `nx-ai.env`; rerun the installer, or set `NX_UFS_SWAP_PRIORITY=match-zram` there, to switch to the balanced default.
 
 Check swap status:
 
@@ -131,7 +145,7 @@ On the reference device the layout is 12 GB zram plus a 16 GB UFS swapfile:
 
 `--autostart` (root, Magisk or KernelSU) installs:
 
-- `/data/adb/service.d/nx-ufs-swap.sh` — activates the UFS swapfile at boot if it exists and is not already active, and keeps its priority above zram.
+- `/data/adb/service.d/nx-ufs-swap.sh` — activates the UFS swapfile at boot if it exists and is not already active, and keeps its priority consistent with the configured swap policy.
 - `/data/adb/service.d/nx-ai-autostart.sh` — starts the router about 30 seconds after boot.
 
 ## llama.cpp and sd-cli binaries

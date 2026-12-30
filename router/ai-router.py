@@ -3189,10 +3189,11 @@ def _ensure_fastclear_lib():
     except Exception as e:
         log("nx_fastclear build skipped: %s" % e)
     return FASTCLEAR_SO if os.path.isfile(FASTCLEAR_SO) else None
-# Prefer UFS swap over zram while a long-context model loads: pages swapped to zram stay in RAM
-# (compressed), pages swapped to the UFS swapfile leave RAM, which is what keeps MemAvailable up.
+# Swap policy: by default the UFS swapfile uses the same priority as zram, so the kernel
+# spreads newly swapped pages across both. install.sh --ufs-swap-priority -> NX_UFS_SWAP_PRIORITY.
 PREFER_UFS_SWAP = str(os.environ.get("NX_PREFER_UFS_SWAP", "1")).strip().lower() not in ("0", "false", "no", "off")
 _UFS_PRIO_STATE = {"changed": False, "orig": None}
+_UFS_SWAP_LOCK = threading.RLock()
 
 
 def _swap_priorities():
@@ -3208,50 +3209,69 @@ def _swap_priorities():
     return out
 
 
-def prefer_ufs_swap_for_load(mid):
-    """Make the UFS swapfile the highest-priority swap while loading, without dropping swap that holds data.
-    Only done when the swapfile holds little data (< 512 MiB), so the brief swapoff cannot flood RAM."""
-    if not PREFER_UFS_SWAP or _UFS_PRIO_STATE["changed"]:
-        return
-    prios = _swap_priorities()
-    ufs = prios.get("/data/local/swapfile")
-    zram = [v for k, v in prios.items() if "zram" in k]
-    if not ufs or not zram:
-        return
-    zmax = max(p for _, p in zram)
-    if ufs[1] > zmax:
-        return
-    if ufs[0] > 512:
-        log("UFS swap holds %d MiB; leaving swap priorities unchanged for %s" % (ufs[0], mid))
-        return
+def _ufs_swap_setting():
+    v = str(os.environ.get("NX_UFS_SWAP_PRIORITY", "match-zram") or "match-zram").strip().lower()
+    if v in ("match-zram", "balanced"):
+        return "match-zram"
+    if v in ("ufs-first", "zram-first"):
+        return v
     try:
-        subprocess.run(["swapoff", "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        newp = min(32767, zmax + 2)
-        r = subprocess.run(["swapon", "-p", str(newp), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        if r.returncode != 0:
-            subprocess.run(["swapon", "-p", str(ufs[1]), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            log("Could not raise UFS swap priority for %s; restored priority %d" % (mid, ufs[1]))
-            return
-        _UFS_PRIO_STATE.update({"changed": True, "orig": ufs[1]})
-        log("UFS swap priority %d -> %d (above zram %d) so load overflow leaves RAM for %s" % (ufs[1], newp, zmax, mid))
-    except Exception as e:
-        log("UFS swap priority change failed: %s" % e)
+        n = int(v)
+        if -32768 <= n <= 32767:
+            return str(n)
+    except Exception:
+        pass
+    return "match-zram"
+
+
+def _ufs_swap_target(prios):
+    zram = [p for k, (_, p) in prios.items() if "zram" in k]
+    zp = max(zram) if zram else 32758
+    setting = _ufs_swap_setting()
+    if setting == "match-zram":
+        return zp
+    if setting == "ufs-first":
+        return min(32767, zp + 2)
+    if setting == "zram-first":
+        return zp - 1
+    return int(setting)
+
+
+def _ufs_swap_change_safe(path):
+    """Changing priority needs swapoff. Allow it only with < 512 MiB in the swapfile and enough
+    free RAM to move all of that data back while staying above the RAM reserve."""
+    try:
+        used_kb = None
+        with open("/proc/swaps") as f:
+            for line in f.read().splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 5 and parts[0] == path:
+                    used_kb = int(parts[3])
+        avail_kb = None
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                    break
+        if used_kb is None or avail_kb is None or used_kb >= 512 * 1024:
+            return False
+        reserve_kb = max(1024, RAM_RESERVE_MIB) * 1024
+        return avail_kb - used_kb >= reserve_kb + 256 * 1024
+    except Exception:
+        return False
+
+
+def prefer_ufs_swap_for_load(mid):
+    """Apply the same configured swap policy before loading; never temporarily override it."""
+    if PREFER_UFS_SWAP:
+        _ensure_ufs_swap_active()
 
 
 def restore_ufs_swap_priority():
-    if not _UFS_PRIO_STATE["changed"]:
-        return
-    prios = _swap_priorities()
-    ufs = prios.get("/data/local/swapfile")
-    orig = _UFS_PRIO_STATE["orig"]
-    if ufs and ufs[0] <= 512 and orig is not None:
-        try:
-            subprocess.run(["swapoff", "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-            subprocess.run(["swapon", "-p", str(orig), "/data/local/swapfile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            log("UFS swap priority restored to %d" % orig)
-        except Exception as e:
-            log("Could not restore UFS swap priority: %s" % e)
-    _UFS_PRIO_STATE.update({"changed": False, "orig": None})
+    """After unloading, apply a pending priority change if it is now safe."""
+    if PREFER_UFS_SWAP:
+        _ensure_ufs_swap_active()
+
 
 _NPU_K_CHOICES = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
 
@@ -3467,47 +3487,46 @@ def estimate_kv_cache_mib(info, cfg, type_k="f16", type_v="f16"):
 
 
 def _ensure_ufs_swap_active():
-    """Auto-activate /data/local/swapfile if it exists on disk but is not mounted (e.g. after reboot).
+    """Auto-activate the UFS swapfile and keep its priority consistent with the configured policy.
 
-    Also keep an already-active swapfile above zram's priority. Boot scripts or an earlier install
-    can leave it active below zram; pages swapped to zram stay in RAM (compressed), so long-context
-    loads then push MemAvailable under the reserve. Raising the priority needs swapoff, so it is
-    only done while the swapfile holds little data (< 512 MiB), e.g. right after boot.
+    Default (match-zram / balanced): read zram's current priority from /proc/swaps and use the same
+    priority, falling back to 32758 if zram is not active. Changing an active swapfile's priority
+    requires swapoff, so it is done only when safe; otherwise the swapfile is left untouched.
     """
     path = os.environ.get("NX_UFS_SWAP_PATH", "/data/local/swapfile") or "/data/local/swapfile"
-    try:
-        want = int(str(os.environ.get("NX_UFS_SWAP_PRIORITY", "32767")).strip())
-    except Exception:
-        want = 32767
-    try:
-        if not os.path.isfile(path):
-            return
-        prios = _swap_priorities()
-        if path not in prios:
-            subprocess.run(["swapon", "-p", str(want), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-            return
-        if want <= 0 or not PREFER_UFS_SWAP:
-            return
-        zram = [p for k, (_, p) in prios.items() if "zram" in k]
-        if not zram:
-            return
-        used_mib, cur = prios[path]
-        zmax = max(zram)
-        target = min(32767, max(want, zmax + 1))
-        if cur > zmax:
-            return
-        if used_mib >= 512:
-            pass  # low priority but swap holds data: do not swapoff a swapfile in use
-            return
-        subprocess.run(["swapoff", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        r = subprocess.run(["swapon", "-p", str(target), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        if r.returncode != 0:
-            subprocess.run(["swapon", "-p", str(cur), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            log("Could not raise UFS swap priority; restored priority %d" % cur)
-            return
-        log("UFS swap priority %d -> %d (above zram %d) so storage swap fills before zram" % (cur, target, zmax))
-    except Exception:
-        pass
+    with _UFS_SWAP_LOCK:
+        try:
+            if not os.path.isfile(path):
+                return
+            prios = _swap_priorities()
+            target = _ufs_swap_target(prios)
+            if path not in prios:
+                subprocess.run(["swapon", "-p", str(target), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                return
+            if not PREFER_UFS_SWAP:
+                return
+            setting = _ufs_swap_setting()
+            relative = setting in ("match-zram", "ufs-first", "zram-first")
+            if not relative and int(setting) <= 0:
+                return  # legacy non-positive numeric priority: only used when first activating
+            if relative and not any("zram" in k for k in prios):
+                return  # wait for zram rather than cycling an active swapfile
+            _, cur = prios[path]
+            if cur == target or not _ufs_swap_change_safe(path):
+                return
+            off = subprocess.run(["swapoff", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            if off.returncode != 0:
+                log("Could not turn off UFS swap to change its priority")
+                return
+            result = subprocess.run(["swapon", "-p", str(target), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            if result.returncode != 0:
+                subprocess.run(["swapon", "-p", str(cur), path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                log("Could not change UFS swap priority; restored priority %d" % cur)
+                return
+            zram = [p for k, (_, p) in prios.items() if "zram" in k]
+            log("UFS swap priority %d -> %d (policy %s, zram %s)" % (cur, target, setting, max(zram) if zram else "inactive"))
+        except Exception:
+            pass
 
 
 def _zram_swap_free_mb():
